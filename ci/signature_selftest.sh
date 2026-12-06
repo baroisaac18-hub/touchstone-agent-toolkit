@@ -195,7 +195,10 @@ try:
     text = open(path, encoding="utf-8", errors="replace").read()
 except OSError:
     text = ""
-match = re.search(pattern + r"\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31})", text)
+# keytool prints colon-separated pairs, apksigner prints 64 bare hex chars:
+# both spellings must normalise to the same value or the identity check is noise.
+match = re.search(
+    pattern + r"\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31}|[0-9A-Fa-f]{64})", text)
 print(match.group(1).replace(":", "").lower() if match else "")
 PY
 }
