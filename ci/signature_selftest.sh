@@ -225,9 +225,13 @@ fi
 } > "$OUT/report.txt"
 require_file "$OUT/report.txt"
 
-python3 - "$OUT" "$RCS" "$TAMPERED_VERDICT" "$TAMPERED_REASON_STATUS" <<'PY'
+UNSIGNED_VERDICT="$(awk -F'verdict=' '/verdict=/{print $2; exit}' \
+  "$OUT/apksigner-test-unsigned.txt" 2>/dev/null || true)"
+UNSIGNED_VERDICT="${UNSIGNED_VERDICT:-NOT VERIFIED}"
+
+python3 - "$OUT" "$RCS" "$TAMPERED_VERDICT" "$TAMPERED_REASON_STATUS" "$UNSIGNED_VERDICT" <<'PY'
 import hashlib, json, os, sys
-out, rcs_raw, tampered_verdict, tampered_status = sys.argv[1:5]
+out, rcs_raw, tampered_verdict, tampered_status, unsigned_verdict = sys.argv[1:6]
 rcs = dict(kv.split("=", 1) for kv in rcs_raw.split() if "=" in kv)
 def sha(p):
     h = hashlib.sha256()
@@ -246,6 +250,10 @@ report = {
             "unsigned/tampered APKs. It is NOT proof of a production signature.",
     "results": {
         "signed_apk_accepted": rcs.get("signed_accepted") == "0",
+        "unsigned_apk_verdict": unsigned_verdict,
+        "tampered_apk_verdict": tampered_verdict,
+        "verdicts_are_distinct": (unsigned_verdict == "UNSIGNED"
+                                  and tampered_verdict == "INVALID"),
         "unsigned_apk_rejected": rcs.get("unsigned_rejected") == "1",
         "tampered_apk_rejected": rcs.get("tampered_rejected") == "1",
         "unsigned_apk_classified_as_unsigned": rcs.get("unsigned_classified") == "0",
@@ -291,10 +299,23 @@ python3 ci/verify_evidence.py check-report-files \
   --require apksigner-test-signed.txt \
   --require apksigner-test-unsigned.txt \
   --require apksigner-test-tampered.txt \
-  --json-require results \
-  --json-require tampered_apk \
-  --json-false production_signing_verified \
+  --require tamper-manifest.json \
+  --require tampered-classification.txt \
+  --json-key report.json:results \
+  --json-key report.json:tampered_apk \
+  --json-key report.json:tampered_apk.signing_block_present_before \
+  --json-key report.json:tampered_apk.signing_block_present_after \
+  --json-key report.json:tampered_apk.bytes_changed_total \
+  --json-false-key report.json:production_signing_verified \
   || fail "the mandatory signature-selftest report artefacts failed validation"
+
+# The tampered sample must still be a *signed* APK whose signature no longer
+# matches: the manifest is cross-checked against the file on disk, so a report
+# that only *claims* a preserved signing block cannot pass.
+python3 ci/verify_evidence.py check-tamper-manifest \
+  --manifest "$OUT/tamper-manifest.json" \
+  --apk "$OUT/test-tampered.apk" \
+  || fail "the tampered APK does not prove that the APK Signing Block survived the edit"
 
 echo "signature selftest PASSED (test key only; production signature still NOT CHECKED)"
 exit 0

@@ -738,6 +738,25 @@ def cmd_check_apk(args):
                   encoding="utf-8") as fh:
             fh.write("apk=%s\nsha256=%s\napksigner=%s\nrc=%d\nverdict=%s\nreason=%s\n\n%s\n"
                      % (apk, sha256_file(apk), signer, proc.returncode, verdict, reason, raw))
+    if args.expect == "any":
+        # Record only. Used for the evidence files: the semantics of a tampered
+        # APK are "must not verify", not "must be rejected with this exact exit
+        # code", and a pass-through run must not assert a verdict it did not ask for.
+        print("signature recorded without assertion (%s)" % verdict)
+        return PASS
+    if args.expect == "tampered":
+        # The tampered sample still contains a signature, so the only outcome
+        # that proves detection is INVALID: apksigner names the digest mismatch.
+        #   * SIGNED       -> the tamper was not detected at all;
+        #   * UNSIGNED     -> the test destroyed the signing block, so "rejected"
+        #                     proves nothing (this is the reviewed defect);
+        #   * NOT VERIFIED -> the rejection reason cannot be named, and a job
+        #                     may not go green on an unproven cause.
+        if proc.returncode == 0 or verdict != "INVALID":
+            _fail("tampered APK was not rejected on its signature: rc=%d verdict=%s (%s)"
+                  % (proc.returncode, verdict, reason))
+        print("tampered expectation met (rc=%d -> %s)" % (proc.returncode, verdict))
+        return PASS
     want = {"signed": "SIGNED", "unsigned": "UNSIGNED", "invalid": "INVALID",
             "not-verified": "NOT VERIFIED"}[args.expect]
     if verdict != want:
@@ -754,6 +773,15 @@ def _json_path(doc, dotted):
             return False, None
         cur = cur[part]
     return True, cur
+
+
+def _split_spec(spec, problems):
+    """Split a NAME:key argument; malformed specs become validation problems."""
+    if ":" not in spec:
+        problems.append("%r must look like FILE:dotted.key" % spec)
+        return spec, ""
+    name, key = spec.split(":", 1)
+    return name, key
 
 
 def cmd_check_report_files(args):
@@ -796,12 +824,113 @@ def cmd_check_report_files(args):
             elif value is not False:
                 problems.append("%s claims %s=%r but this run may not claim that"
                                 % (name, key, value))
+    for spec in args.json_key:
+        name, key = _split_spec(spec, problems)
+        doc = docs.get(name)
+        if doc is None:
+            if name in args.require:
+                problems.append("cannot check key %r: %s is not a JSON document" % (key, name))
+            continue
+        found, _value = _json_path(doc, key)
+        if not found:
+            problems.append("%s has no key %r" % (name, key))
+    for spec in args.json_false_key:
+        name, key = _split_spec(spec, problems)
+        doc = docs.get(name)
+        if doc is None:
+            if name in args.require:
+                problems.append("cannot check key %r: %s is not a JSON document" % (key, name))
+            continue
+        found, value = _json_path(doc, key)
+        if not found:
+            problems.append("%s has no key %r to confirm it is false" % (name, key))
+        elif value is not False:
+            problems.append("%s claims %s=%r but this run may not claim that"
+                            % (name, key, value))
     if problems:
         for problem in problems:
             print("  report problem: %s" % problem)
         _fail("%d problem(s) with the mandatory report artefacts" % len(problems))
     print("mandatory report artefacts OK (%d file(s), %d json key(s) checked)"
           % (len(args.require), len(args.json_require)))
+    return PASS
+
+
+def cmd_check_tamper_manifest(args):
+    """Prove that the tampered APK still carries the APK Signing Block.
+
+    The point of the tampered sample is "the signed content changed while the
+    signature structure stayed in place". A zip rebuilt with python zipfile has
+    no signing block at all, so apksigner rejects it as unsigned and the test
+    proves nothing. This command reads the manifest written by
+    ci/tamper_apk.py and cross-checks it against the APK on disk:
+      * the block was present before and after the edit, with a non-zero size,
+      * exactly one byte changed (so the entry digest broke, nothing else),
+      * the APK is byte-for-byte the file the manifest describes,
+      * the reported block offset/size still lie inside the file.
+    """
+    problems = []
+    try:
+        with open(args.manifest, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except Exception as exc:  # noqa: BLE001 - unreadable proof is a failure
+        _fail("cannot read tamper manifest %s: %s" % (args.manifest, exc))
+    required = ("entry", "tampered_file_offset", "bytes_changed_total",
+                "signing_block_present_before", "signing_block_present_after",
+                "signing_block_offset_before", "signing_block_offset_after",
+                "signing_block_size", "signing_block_schemes",
+                "source_sha256", "tampered_sha256", "tampered_size")
+    for key in required:
+        if key not in doc:
+            problems.append("tamper manifest is missing %r" % key)
+    if problems:
+        for problem in problems:
+            print("  tamper problem: %s" % problem)
+        _fail("%d problem(s) with the tamper manifest" % len(problems))
+
+    if doc["signing_block_present_before"] is not True:
+        problems.append("the APK had no APK Signing Block before the tamper")
+    if doc["signing_block_present_after"] is not True:
+        problems.append("the tamper destroyed the APK Signing Block")
+    if not isinstance(doc["signing_block_size"], int) or doc["signing_block_size"] <= 0:
+        problems.append("signing block size is %r" % (doc["signing_block_size"],))
+    if not doc["signing_block_schemes"]:
+        problems.append("no signature scheme was reported inside the block")
+    if doc["bytes_changed_total"] != 1:
+        problems.append("expected exactly 1 changed byte, manifest says %r"
+                        % (doc["bytes_changed_total"],))
+    if doc["signing_block_offset_before"] != doc["signing_block_offset_after"]:
+        problems.append("the signing block moved during the tamper (%r -> %r)"
+                        % (doc["signing_block_offset_before"],
+                           doc["signing_block_offset_after"]))
+
+    if not os.path.isfile(args.apk):
+        problems.append("tampered APK not found: %s" % args.apk)
+    else:
+        digest = sha256_file(args.apk)
+        size = os.path.getsize(args.apk)
+        if digest != doc["tampered_sha256"]:
+            problems.append("APK sha256 %s does not match the manifest %s"
+                            % (digest[:16], str(doc["tampered_sha256"])[:16]))
+        if size != doc["tampered_size"]:
+            problems.append("APK size %d does not match the manifest %d"
+                            % (size, doc["tampered_size"]))
+        if doc["source_sha256"] == doc["tampered_sha256"]:
+            problems.append("the tampered APK is identical to the source APK")
+        end = doc["signing_block_offset_before"] + doc["signing_block_size"]
+        if not 0 < doc["signing_block_offset_before"] < end <= size:
+            problems.append("signing block window [%r,%r) is outside the %d byte APK"
+                            % (doc["signing_block_offset_before"], end, size))
+
+    if problems:
+        for problem in problems:
+            print("  tamper problem: %s" % problem)
+        _fail("%d problem(s): the tampered APK does not prove a preserved signature"
+              % len(problems))
+    print("tamper proof OK: entry=%s, 1 byte changed at %d, signing block %d bytes "
+          "at offset %d (%s), present before and after"
+          % (doc["entry"], doc["tampered_file_offset"], doc["signing_block_size"],
+             doc["signing_block_offset_before"], ",".join(doc["signing_block_schemes"])))
     return PASS
 
 
@@ -942,7 +1071,9 @@ def main(argv=None):
 
     k = sub.add_parser("check-apk", help="assert APK signature verdict (signed/unsigned)")
     k.add_argument("--apk", required=True)
-    k.add_argument("--expect", choices=["signed", "unsigned", "invalid", "not-verified"],
+    k.add_argument("--expect",
+                   choices=["signed", "unsigned", "invalid", "not-verified",
+                            "tampered", "any"],
                    required=True)
     k.add_argument("--apksigner", default="")
     k.add_argument("--report-dir", default="")
@@ -957,7 +1088,17 @@ def main(argv=None):
                    help="dotted key that must exist in every required .json file")
     r.add_argument("--json-false", action="append", default=[],
                    help="dotted key that must be present and exactly false")
+    r.add_argument("--json-key", action="append", default=[],
+                   help="NAME:dotted.key -- required key in that one report file only")
+    r.add_argument("--json-false-key", action="append", default=[],
+                   help="NAME:dotted.key -- NAME must carry the key and it must be false")
     r.set_defaults(func=cmd_check_report_files)
+
+    tm = sub.add_parser("check-tamper-manifest",
+                        help="prove a tampered APK still carries its APK Signing Block")
+    tm.add_argument("--manifest", required=True)
+    tm.add_argument("--apk", required=True)
+    tm.set_defaults(func=cmd_check_tamper_manifest)
 
     m = sub.add_parser("summary", help="write test-summary.json bound to the run")
     m.add_argument("--artifacts", required=True)

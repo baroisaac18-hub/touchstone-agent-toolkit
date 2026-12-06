@@ -28,6 +28,7 @@ Usage:
 Exit codes: 0 ok, 1 the requested property does not hold (message on stdout).
 """
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -241,6 +242,11 @@ def tamper(src, dst, manifest_path=None, entry_name=None, offset=None):
         "signing_block_size": block["size"],
         "central_directory_offset": eocd["cd_offset"],
         "central_directory_unchanged": True,
+        "source_apk": os.path.basename(src),
+        "source_sha256": hashlib.sha256(open(src, "rb").read()).hexdigest(),
+        "source_size": os.path.getsize(src),
+        "tampered_sha256": hashlib.sha256(data).hexdigest(),
+        "tampered_size": len(data),
         "note": ("One byte of signed entry data was changed in place; the APK Signing "
                  "Block and the central directory were left byte-identical, so the file "
                  "is still a signed APK and apksigner must reject it on the signature "

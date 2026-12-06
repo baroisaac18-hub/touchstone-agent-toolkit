@@ -442,7 +442,7 @@ jobs:
             echo "### Signature selftest"
             echo "- status: $STATUS"
             echo "- key: throw-away test key generated in this run (no production key, no secret)"
-            echo "- checks: signed test APK accepted; unsigned APK rejected with verdict UNSIGNED; tampered APK (signing block preserved) rejected with verdict INVALID or NOT VERIFIED -- never reported as UNSIGNED"
+            echo "- checks: signed test APK accepted; unsigned APK rejected with verdict UNSIGNED; tampered APK rejected with verdict INVALID (signing block preserved, signature digest mismatch); a UNSIGNED or NOT VERIFIED verdict fails the job"
             echo ""
             echo "> This does not verify production signing."
           } >> "$GITHUB_STEP_SUMMARY"

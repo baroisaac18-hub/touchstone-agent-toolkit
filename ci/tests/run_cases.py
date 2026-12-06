@@ -763,6 +763,116 @@ def main():
     check("68 missing mandatory output aborts instead of warning",
           "mandatory output is missing" in sh and "mandatory output is empty" in sh)
 
+    # ------------------------------------------------------------------ #
+    # new verdict modes: "any" records, "tampered" means "must not verify"
+    # ------------------------------------------------------------------ #
+    d = os.path.join(tmp, "modes")
+    os.makedirs(d, exist_ok=True)
+    signer_ok = os.path.join(tmp, "signer-ok.sh")
+    signer_unsigned = os.path.join(tmp, "signer-unsigned.sh")
+    signer_invalid = os.path.join(tmp, "signer-invalid.sh")
+    stub_apksigner(signer_ok, "ok")
+    stub_apksigner(signer_unsigned, "unsigned")
+    stub_apksigner(signer_invalid, "invalid")
+    stub_apksigner(os.path.join(tmp, "signer-unknown.sh"), "unknown")
+    plain_apk = os.path.join(d, "plain.apk")
+    build_apk(plain_apk)
+
+    case("69 --expect any records an unsigned APK without asserting", PASS,
+         ["check-apk", "--apk", plain_apk, "--expect", "any",
+          "--apksigner", signer_unsigned, "--report-dir", os.path.join(d, "any")])
+
+    case("70 --expect tampered rejects a correctly signed APK", FAIL,
+         ["check-apk", "--apk", plain_apk, "--expect", "tampered",
+          "--apksigner", signer_ok, "--report-dir", os.path.join(d, "t-signed")])
+
+    case("71 --expect tampered accepts a digest mismatch", PASS,
+         ["check-apk", "--apk", plain_apk, "--expect", "tampered",
+          "--apksigner", signer_invalid, "--report-dir", os.path.join(d, "t-invalid")])
+
+    case("72 --expect tampered rejects an uninterpretable verdict", FAIL,
+         ["check-apk", "--apk", plain_apk, "--expect", "tampered",
+          "--apksigner", os.path.join(tmp, "signer-unknown.sh"),
+          "--report-dir", os.path.join(d, "t-unknown")])
+
+    # ------------------------------------------------------------------ #
+    # tamper proof: the signing block must still be there after the edit
+    # ------------------------------------------------------------------ #
+    tb = os.path.join(tmp, "tamper")
+    os.makedirs(tb, exist_ok=True)
+    tamper = os.path.join(os.path.dirname(HERE), "tamper_apk.py")
+    src = os.path.join(tb, "test-signed.apk")
+    dst = os.path.join(tb, "test-tampered.apk")
+    man = os.path.join(tb, "tamper-manifest.json")
+    build_apk(src)
+    rc, out = run_tool(tamper, ["--src", src, "--dst", dst, "--manifest", man])
+    check("73 tamper tool keeps the APK Signing Block", rc == 0 and "signing block" in out,
+          out[-200:])
+
+    case("74 check-tamper-manifest accepts a preserved signing block", PASS,
+         ["check-tamper-manifest", "--manifest", man, "--apk", dst])
+
+    # a real APK rebuilt by python zipfile loses the block; the tool must refuse
+    nob = os.path.join(tb, "no-block.apk")
+    build_apk(nob, with_block=False)
+    rc_nob, out_nob = run_tool(tamper, ["--src", nob, "--dst", os.path.join(tb, "x.apk"),
+                                        "--manifest", os.path.join(tb, "x.json")])
+    check("75 tamper tool refuses an APK without a signing block",
+          rc_nob != 0 and "signing block" in out_nob.lower(), out_nob[-200:])
+
+    with open(man, encoding="utf-8") as fh:
+        good = json.load(fh)
+
+    def variant(**changes):
+        doc = dict(good)
+        doc.update(changes)
+        tag = "_".join("%s-%s" % (k, type(v).__name__) for k, v in sorted(changes.items()))
+        p = os.path.join(tb, "m-%s.json" % tag)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        return p
+
+    case("76 check-tamper-manifest rejects a wrong APK hash", FAIL,
+         ["check-tamper-manifest", "--manifest",
+          variant(tampered_sha256="0" * 64), "--apk", dst])
+
+    case("77 check-tamper-manifest rejects more than one changed byte", FAIL,
+         ["check-tamper-manifest", "--manifest",
+          variant(bytes_changed_total=2), "--apk", dst])
+
+    case("78 check-tamper-manifest rejects a destroyed block claim", FAIL,
+         ["check-tamper-manifest", "--manifest",
+          variant(signing_block_present_after=False), "--apk", dst])
+
+    case("79 check-tamper-manifest rejects a missing key", FAIL,
+         ["check-tamper-manifest", "--manifest",
+          variant(signing_block_schemes=[]), "--apk", dst])
+
+    # ------------------------------------------------------------------ #
+    # report keys are scoped per file, so one file cannot satisfy another
+    # ------------------------------------------------------------------ #
+    rd = os.path.join(tmp, "scoped")
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, "report.json"), "w", encoding="utf-8") as fh:
+        json.dump({"results": {}, "production_signing_verified": False}, fh)
+    with open(os.path.join(rd, "tamper-manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump({"entry": "resources.arsc"}, fh)
+
+    case("80 scoped key passes when the named file carries it", PASS,
+         ["check-report-files", "--dir", rd, "--require", "report.json",
+          "--require", "tamper-manifest.json",
+          "--json-key", "report.json:results",
+          "--json-false-key", "report.json:production_signing_verified"])
+
+    case("81 scoped key fails when only another file carries it", FAIL,
+         ["check-report-files", "--dir", rd, "--require", "report.json",
+          "--require", "tamper-manifest.json",
+          "--json-key", "tamper-manifest.json:results"])
+
+    case("82 malformed key spec is rejected", FAIL,
+         ["check-report-files", "--dir", rd, "--require", "report.json",
+          "--json-key", "results"])
+
     shutil.rmtree(tmp, ignore_errors=True)
 
     width = max(len(r[0]) for r in results)
