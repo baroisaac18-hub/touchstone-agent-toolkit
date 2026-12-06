@@ -8,6 +8,15 @@
 #   - shell variables defined in the workflow YAML do NOT survive between lines.
 # Keeping the whole sequence in one bash file removes both problems and makes
 # the step testable outside CI.
+#
+# Screenshot delivery: the test writes its PNG into
+#   externalFilesDir/additional_test_output/screenshots
+# which maps to /sdcard/Android/data/<pkg>/files/... . Since API 30 the `shell`
+# user cannot traverse /sdcard/Android/data/<pkg>, so a plain `adb pull` reports
+# "no such file" even when the file exists. The pull therefore goes through
+# `run-as <pkg>` (valid because the debug variant is debuggable) and a tar
+# stream. A plain adb pull is still attempted and its output is recorded, so a
+# failure is visible in the artifact rather than silently swallowed.
 set -uo pipefail
 
 API="${1:?usage: run_instrumentation.sh <api-level>}"
@@ -47,24 +56,27 @@ echo "gradle_connected_test_rc=$TEST_RC"
 echo "=== pull device screenshots via ADB (in-test capture is not artifact delivery) ==="
 {
   echo "device_dir=$DEVICE_DIR"
-  if adb -s "$SERIAL" shell test -d "$DEVICE_DIR"; then
-    echo "device_dir_present=yes"
-    adb -s "$SERIAL" shell ls -l "$DEVICE_DIR"
-    if adb -s "$SERIAL" pull "$DEVICE_DIR/." "$SHOTS/device-pulled"; then
-      echo "adb_pull=ok"
+  echo "--- probe as app uid via run-as (debuggable debug build) ---"
+  if adb -s "$SERIAL" shell run-as "$PKG" ls -l "$DEVICE_DIR"; then
+    echo "run_as_probe=ok"
+    TAR="$LOGS/device-shots-api${API}.tar"
+    adb -s "$SERIAL" exec-out "run-as $PKG sh -c 'cd $DEVICE_DIR && tar -cf - .'" > "$TAR"
+    echo "tar_stream_rc=$? size=$(stat -c %s "$TAR" 2>/dev/null || echo 0)"
+    if tar -xf "$TAR" -C "$SHOTS/device-pulled"; then
+      echo "untar=ok"
     else
-      echo "adb_pull=failed, falling back to tar stream"
-      adb -s "$SERIAL" exec-out "cd $DEVICE_DIR && tar -cf - ." > "$LOGS/device-shots-api${API}.tar"
-      tar -xf "$LOGS/device-shots-api${API}.tar" -C "$SHOTS/device-pulled"
-      echo "tar_fallback_rc=$?"
+      echo "untar=failed"
     fi
   else
-    echo "device_dir_present=no (test wrote nothing to externalFilesDir/additional_test_output/screenshots)"
+    echo "run_as_probe=failed (app not debuggable, or test wrote nothing to externalFilesDir/additional_test_output/screenshots)"
   fi
+  echo "--- plain adb pull (control: the shell user cannot read /sdcard/Android/data/<pkg> on API>=30) ---"
+  adb -s "$SERIAL" pull "$DEVICE_DIR/." "$SHOTS/device-pulled" 2>&1 | tail -n 3
+  echo "adb_pull_rc=$?"
 } 2>&1 | tee "$LOGS/adb-pull-api${API}.txt"
 
 echo "pulled PNGs:"
-find "$SHOTS/device-pulled" -name '*.png' -printf '%p %s bytes\n' 2>/dev/null || echo "(none)"
+find "$SHOTS/device-pulled" -maxdepth 1 -name '*.png' -printf '%p %s bytes\n' 2>/dev/null || echo "(none)"
 
 adb -s "$SERIAL" exec-out screencap -p > "$SHOTS/runner-captures/post-tests-api${API}.png" \
   || echo "post-test runner capture failed"
