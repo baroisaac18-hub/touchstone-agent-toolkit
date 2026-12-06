@@ -113,7 +113,23 @@ def junit_testcases(paths):
 # The gate must inspect pixels: byte size and the PNG signature are trivially
 # forgeable and are therefore never treated as proof of visible content.
 # --------------------------------------------------------------------------- #
+PNG_COLOUR_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+PNG_ALLOWED_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8),
+                      4: (8, 16), 6: (8, 16)}
+
+
 def decode_png(path):
+    """Decode a non-interlaced PNG of colour type 0/2/3/4/6.
+
+    Review finding: only 8-bit RGB / 8-bit gray were really handled, so colour
+    type 3 (indexed) and colour type 4 (gray + alpha) images were reported as
+    "not a decodable PNG" even though both are legitimate screenshots. Type 3 is
+    expanded through PLTE and type 4 / 6 have their alpha channel dropped, so the
+    caller always receives gray (channels == 1) or RGB (channels == 3) pixels.
+
+    Returns (width, height, channels, pixels, meta); meta reports the original
+    colour type and bit depth so a report can name the flavour that passed.
+    """
     data = open(path, "rb").read()
     if not data.startswith(PNG_SIG):
         raise ValueError("missing PNG signature")
@@ -121,6 +137,8 @@ def decode_png(path):
     width = height = None
     bit_depth = colour_type = interlace = None
     idat = bytearray()
+    palette = b""
+    has_trns = False
     while pos + 8 <= len(data):
         length = struct.unpack(">I", data[pos:pos + 4])[0]
         kind = data[pos + 4:pos + 8]
@@ -129,28 +147,42 @@ def decode_png(path):
         if kind == b"IHDR":
             width, height, bit_depth, colour_type, _comp, _filt, interlace = \
                 struct.unpack(">IIBBBBB", chunk)
+        elif kind == b"PLTE":
+            palette = chunk
+        elif kind == b"tRNS":
+            has_trns = True
         elif kind == b"IDAT":
             idat += chunk
         elif kind == b"IEND":
             break
     if width is None or height is None:
         raise ValueError("no IHDR chunk")
-    if bit_depth != 8:
-        raise ValueError("unsupported bit depth %r (only 8-bit PNG is checked)" % bit_depth)
     if interlace != 0:
         raise ValueError("interlaced PNG is not supported by this checker")
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour_type)
-    if channels is None:
+    if colour_type not in PNG_COLOUR_CHANNELS:
         raise ValueError("unsupported colour type %r" % colour_type)
+    if bit_depth not in PNG_ALLOWED_DEPTHS[colour_type]:
+        raise ValueError("unsupported bit depth %r for colour type %r"
+                         % (bit_depth, colour_type))
+    if colour_type == 3 and not palette:
+        raise ValueError("indexed PNG (colour type 3) has no PLTE palette chunk")
+    if colour_type == 3 and len(palette) % 3:
+        raise ValueError("PLTE palette length %d is not a multiple of 3" % len(palette))
+    src_channels = PNG_COLOUR_CHANNELS[colour_type]
+    bits_per_pixel = src_channels * bit_depth
+    bpp = max(1, bits_per_pixel // 8)  # filter step: at least one byte
+    stride = (width * bits_per_pixel + 7) // 8
     try:
         raw = zlib.decompress(bytes(idat))
     except zlib.error as exc:
-        raise ValueError("IDAT stream is not valid zlib data: %s" % exc)
-    stride = width * channels
+        raise ValueError("IDAT stream is not a valid zlib stream: %s" % exc)
     if len(raw) < height * (stride + 1):
         raise ValueError("truncated pixel data (%d bytes for %dx%d)"
                          % (len(raw), width, height))
-    out = bytearray(height * stride)
+    out_channels = 1 if colour_type in (0, 4) else 3
+    out = bytearray(height * width * out_channels)
+    palette_rgb = [(palette[i], palette[i + 1], palette[i + 2])
+                   for i in range(0, len(palette) - 2, 3)] if colour_type == 3 else []
     prev = bytearray(stride)
     p = 0
     for y in range(height):
@@ -159,20 +191,20 @@ def decode_png(path):
         line = bytearray(raw[p:p + stride])
         p += stride
         if ftype == 1:
-            for i in range(channels, stride):
-                line[i] = (line[i] + line[i - channels]) & 0xFF
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
         elif ftype == 2:
             for i in range(stride):
                 line[i] = (line[i] + prev[i]) & 0xFF
         elif ftype == 3:
             for i in range(stride):
-                left = line[i - channels] if i >= channels else 0
+                left = line[i - bpp] if i >= bpp else 0
                 line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
         elif ftype == 4:
             for i in range(stride):
-                left = line[i - channels] if i >= channels else 0
+                left = line[i - bpp] if i >= bpp else 0
                 up = prev[i]
-                upleft = prev[i - channels] if i >= channels else 0
+                upleft = prev[i - bpp] if i >= bpp else 0
                 pa = abs(up - upleft)
                 pb = abs(left - upleft)
                 pc = abs(left + up - 2 * upleft)
@@ -180,14 +212,67 @@ def decode_png(path):
                 line[i] = (line[i] + pred) & 0xFF
         elif ftype != 0:
             raise ValueError("unknown PNG filter type %d on row %d" % (ftype, y))
-        out[y * stride:(y + 1) * stride] = line
+        row = y * width
+        if colour_type == 0:
+            if bit_depth == 8:
+                out[row:row + width] = line[:width]
+            elif bit_depth == 16:
+                out[row:row + width] = line[0:2 * width:2]
+            else:
+                mask = (1 << bit_depth) - 1
+                for x in range(width):
+                    bit = x * bit_depth
+                    value = (line[bit >> 3] >> (8 - bit_depth - (bit & 7))) & mask
+                    out[row + x] = (value * 255) // mask
+        elif colour_type == 2:
+            if bit_depth == 8:
+                out[row * 3:(row + width) * 3] = line[:width * 3]
+            else:
+                for x in range(width):
+                    base = x * 6
+                    out[(row + x) * 3:(row + x) * 3 + 3] = bytes(
+                        (line[base], line[base + 2], line[base + 4]))
+        elif colour_type == 3:
+            if bit_depth == 8:
+                indices = line[:width]
+            else:
+                mask = (1 << bit_depth) - 1
+                indices = bytearray(width)
+                for x in range(width):
+                    bit = x * bit_depth
+                    indices[x] = (line[bit >> 3] >> (8 - bit_depth - (bit & 7))) & mask
+            for x in range(width):
+                entry = indices[x]
+                if entry >= len(palette_rgb):
+                    raise ValueError("palette index %d is out of range (PLTE has %d "
+                                     "entries)" % (entry, len(palette_rgb)))
+                out[(row + x) * 3:(row + x) * 3 + 3] = bytes(palette_rgb[entry])
+        elif colour_type == 4:
+            if bit_depth == 8:
+                out[row:row + width] = line[0:2 * width:2]
+            else:
+                out[row:row + width] = line[0:4 * width:4]
+        else:  # colour_type == 6
+            if bit_depth == 8:
+                for x in range(width):
+                    base = x * 4
+                    out[(row + x) * 3:(row + x) * 3 + 3] = bytes(
+                        (line[base], line[base + 1], line[base + 2]))
+            else:
+                for x in range(width):
+                    base = x * 8
+                    out[(row + x) * 3:(row + x) * 3 + 3] = bytes(
+                        (line[base], line[base + 2], line[base + 4]))
         prev = line
-    return width, height, channels, bytes(out)
+    meta = {"colour_type": colour_type, "bit_depth": bit_depth,
+            "palette_entries": len(palette_rgb), "trns": has_trns,
+            "alpha_channel_dropped": colour_type in (4, 6)}
+    return width, height, out_channels, bytes(out), meta
 
 
 def image_stats(path):
     """Decode a PNG and measure whether it can plausibly be a rendered UI."""
-    width, height, channels, pix = decode_png(path)
+    width, height, channels, pix, meta = decode_png(path)
     pixels = width * height
     step = max(1, pixels // 200000)  # subsample large screenshots
     lums = []
@@ -209,7 +294,11 @@ def image_stats(path):
     return {"width": width, "height": height, "channels": channels,
             "sampled_pixels": len(lums), "unique_colours": len(colours),
             "median_luminance": median, "content_ratio": round(content, 6),
-            "near_black_ratio": round(dark, 6)}
+            "near_black_ratio": round(dark, 6),
+            "png_colour_type": meta["colour_type"],
+            "png_bit_depth": meta["bit_depth"],
+            "png_palette_entries": meta["palette_entries"],
+            "png_alpha_dropped": meta["alpha_channel_dropped"]}
 
 
 def _visual_problem(path, args):
@@ -447,9 +536,12 @@ def cmd_check_visual(args):
             problems.append(reason)
             continue
         st = image_stats(path)
-        print("  device screenshot %s %dx%d colours=%d content_ratio=%.4f near_black=%.4f"
+        print("  device screenshot %s %dx%d colours=%d content_ratio=%.4f near_black=%.4f "
+              "png=colour_type_%d/%d-bit%s"
               % (name, st["width"], st["height"], st["unique_colours"],
-                 st["content_ratio"], st["near_black_ratio"]))
+                 st["content_ratio"], st["near_black_ratio"],
+                 st["png_colour_type"], st["png_bit_depth"],
+                 " (palette expanded)" if st["png_palette_entries"] else ""))
         accepted.append({"name": name, "sha256": item["sha256"], "stats": st})
 
     for name in sorted(set(os.listdir(expected_dir)) - {i.get("name") for i in listed}):
@@ -564,6 +656,60 @@ def cmd_check_upstream(args):
     return PASS
 
 
+APK_VERDICTS = ("SIGNED", "UNSIGNED", "INVALID", "NOT VERIFIED")
+
+# apksigner's exit code alone cannot tell "no signature at all" from "signature
+# present but it does not cover what is in the file". These patterns are the
+# only basis for the finer verdict; when nothing matches the verdict is
+# explicitly NOT VERIFIED instead of guessing.
+APK_UNSIGNED_PATTERNS = (
+    r"missing\s+META-INF/MANIFEST\.MF",
+    r"does not contain\s+META-INF/MANIFEST\.MF",
+    r"\bAPK is not signed\b",
+    r"\bnot signed at all\b",
+    r"\bdoes not have a signature\b",
+    r"\bno signatures found\b",
+)
+APK_INVALID_PATTERNS = (
+    r"digest[^\n]*does not match",
+    r"digest[^\n]*mismatch",
+    r"integrity check failed",
+    r"signature[^\n]*does not match",
+    r"no such signature was found",
+    r"signature is stripped",
+    r"signature stripped",
+    r"certificate[^\n]*does not match",
+    r"signature verification failed",
+    r"failed to verify",
+    r"verification failed",
+)
+
+
+def classify_apk(rc, raw):
+    """Map (exit code, apksigner output) to an explicit verdict + reason.
+
+    Review finding: every non-zero exit code used to be reported as
+    "UNSIGNED/INVALID", so the report claimed a distinction it never made. The
+    exit code still decides *signed vs not signed*; the finer unsigned/invalid
+    split comes from the message text, and if the text matches nothing the
+    verdict is NOT VERIFIED (an honest statement, not a green claim).
+    """
+    if rc == 0:
+        return "SIGNED", "apksigner exited 0: the signature it checked verifies"
+    for pattern in APK_UNSIGNED_PATTERNS:
+        match = re.search(pattern, raw, re.IGNORECASE)
+        if match:
+            return "UNSIGNED", ("apksigner reported %r: there is no signature in the "
+                                "file at all" % match.group(0).strip())
+    for pattern in APK_INVALID_PATTERNS:
+        match = re.search(pattern, raw, re.IGNORECASE)
+        if match:
+            return "INVALID", ("apksigner reported %r: a signature is present but it "
+                               "does not match the file content" % match.group(0).strip())
+    return "NOT VERIFIED", ("apksigner exited %d but its output does not say whether the "
+                            "APK is unsigned or its signature is invalid" % rc)
+
+
 def cmd_check_apk(args):
     """Classify an APK signature with apksigner and assert the expected verdict.
 
@@ -578,23 +724,84 @@ def cmd_check_apk(args):
         _blocked("apksigner not found (%r) -- cannot verify APK signatures" % signer)
     proc = subprocess.run([signer, "verify", "--print-certs", apk],
                           capture_output=True, text=True)
-    raw = (proc.stdout or "") + (proc.stderr or "")
-    observed = "SIGNED" if proc.returncode == 0 else "UNSIGNED/INVALID"
-    print("%s: apksigner rc=%d -> %s" % (os.path.basename(apk), proc.returncode, observed))
-    for line in raw.strip().splitlines()[:12]:
+    raw = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    verdict, reason = classify_apk(proc.returncode, raw)
+    print("%s: apksigner rc=%d -> verdict=%s" % (os.path.basename(apk),
+                                                 proc.returncode, verdict))
+    print("  reason: %s" % reason)
+    for line in raw.splitlines()[:12]:
         print("  " + line)
     if args.report_dir:
         os.makedirs(args.report_dir, exist_ok=True)
         stem = os.path.splitext(os.path.basename(apk))[0]
         with open(os.path.join(args.report_dir, "apksigner-%s.txt" % stem), "w",
                   encoding="utf-8") as fh:
-            fh.write("apk=%s\nsha256=%s\napksigner=%s\nrc=%d\nverdict=%s\n\n%s\n"
-                     % (apk, sha256_file(apk), signer, proc.returncode, observed, raw))
-    want = "SIGNED" if args.expect == "signed" else "UNSIGNED"
-    if not observed.startswith(want):
-        _fail("expected %s APK but apksigner reports %s for %s"
-              % (want, observed, os.path.basename(apk)))
-    print("signature expectation met (%s)" % args.expect)
+            fh.write("apk=%s\nsha256=%s\napksigner=%s\nrc=%d\nverdict=%s\nreason=%s\n\n%s\n"
+                     % (apk, sha256_file(apk), signer, proc.returncode, verdict, reason, raw))
+    want = {"signed": "SIGNED", "unsigned": "UNSIGNED", "invalid": "INVALID",
+            "not-verified": "NOT VERIFIED"}[args.expect]
+    if verdict != want:
+        _fail("expected %s but apksigner classification is %s (%s) for %s"
+              % (want, verdict, reason, os.path.basename(apk)))
+    print("signature expectation met (%s -> %s)" % (args.expect, verdict))
+    return PASS
+
+
+def _json_path(doc, dotted):
+    cur = doc
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def cmd_check_report_files(args):
+    """Fail when a mandatory report artefact is missing, empty or unparsable.
+
+    Review finding: signature_selftest.sh runs without `set -e` in the reviewed
+    revision, so a failure to write report.json / report.txt could still end
+    with the script printing PASSED. This command is the last step of the job:
+    if any required artefact is absent, zero bytes, invalid JSON or missing a
+    required key, the step exits non-zero and the job cannot be green.
+    """
+    problems, docs = [], {}
+    for name in args.require:
+        path = os.path.join(args.dir, name)
+        if not os.path.isfile(path):
+            problems.append("missing mandatory report file: %s" % name)
+            continue
+        if os.path.getsize(path) == 0:
+            problems.append("mandatory report file is empty: %s" % name)
+            continue
+        if name.lower().endswith(".json"):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    docs[name] = json.load(fh)
+            except Exception as exc:  # noqa: BLE001 - any parse error is fatal here
+                problems.append("%s is not valid JSON: %s" % (name, exc))
+        elif name.lower().endswith(".txt"):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                if not fh.read().strip():
+                    problems.append("%s contains no text" % name)
+    for name, doc in docs.items():
+        for key in args.json_require:
+            found, _value = _json_path(doc, key)
+            if not found:
+                problems.append("%s has no key %r" % (name, key))
+        for key in args.json_false:
+            found, value = _json_path(doc, key)
+            if not found:
+                problems.append("%s has no key %r to confirm it is false" % (name, key))
+            elif value is not False:
+                problems.append("%s claims %s=%r but this run may not claim that"
+                                % (name, key, value))
+    if problems:
+        for problem in problems:
+            print("  report problem: %s" % problem)
+        _fail("%d problem(s) with the mandatory report artefacts" % len(problems))
+    print("mandatory report artefacts OK (%d file(s), %d json key(s) checked)"
+          % (len(args.require), len(args.json_require)))
     return PASS
 
 
@@ -735,10 +942,22 @@ def main(argv=None):
 
     k = sub.add_parser("check-apk", help="assert APK signature verdict (signed/unsigned)")
     k.add_argument("--apk", required=True)
-    k.add_argument("--expect", choices=["signed", "unsigned"], required=True)
+    k.add_argument("--expect", choices=["signed", "unsigned", "invalid", "not-verified"],
+                   required=True)
     k.add_argument("--apksigner", default="")
     k.add_argument("--report-dir", default="")
     k.set_defaults(func=cmd_check_apk)
+
+    r = sub.add_parser("check-report-files",
+                       help="fail when a mandatory report artefact is missing/empty/invalid")
+    r.add_argument("--dir", required=True)
+    r.add_argument("--require", action="append", default=[],
+                   help="file name that must exist and be non-empty (repeatable)")
+    r.add_argument("--json-require", action="append", default=[],
+                   help="dotted key that must exist in every required .json file")
+    r.add_argument("--json-false", action="append", default=[],
+                   help="dotted key that must be present and exactly false")
+    r.set_defaults(func=cmd_check_report_files)
 
     m = sub.add_parser("summary", help="write test-summary.json bound to the run")
     m.add_argument("--artifacts", required=True)

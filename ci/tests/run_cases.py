@@ -143,16 +143,147 @@ def visual_args(d, manifest, api="34", xml_dir=None, min_files=1):
     return args
 
 
-def stub_apksigner(path, rc):
+def stub_apksigner(path, mode):
+    """Stub apksigner whose output mimics the messages the real tool prints.
+
+    mode: "ok" (verifies), "unsigned" (no signature at all), "invalid"
+    (signature present but it does not cover the file), "unknown" (a failure the
+    classifier must refuse to interpret).
+    """
+    scripts = {
+        "ok": ('echo "Verifies"\n'
+               'echo "Verified using v2 scheme (APK Signature Scheme v2): true"\n'),
+        "unsigned": ('echo "DOES NOT VERIFY"\n'
+                     'echo "ERROR: Missing META-INF/MANIFEST.MF"\n'),
+        "invalid": ('echo "DOES NOT VERIFY"\n'
+                    'echo "ERROR: APK Signature Scheme v2 signature #1: digest of '
+                    'contents does not match"\n'),
+        "unknown": ('echo "DOES NOT VERIFY"\n'
+                    'echo "ERROR: unexpected verifier condition 42"\n'),
+    }
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n")
-        if rc == 0:
-            fh.write('echo "Verifies"\n')
-            fh.write('echo "Verified using v2 scheme (APK Signature Scheme v2): true"\n')
-        else:
-            fh.write('echo "DOES NOT VERIFY"\n')
-        fh.write("exit %d\n" % rc)
+        fh.write(scripts[mode])
+        fh.write("exit %d\n" % (0 if mode == "ok" else 1))
     os.chmod(path, 0o755)
+
+
+def run_tool(script, args):
+    proc = subprocess.run([sys.executable, script] + args, capture_output=True, text=True)
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def check(name, ok, detail=""):
+    """Record an assertion verified in this process instead of via an exit code."""
+    results.append((name, "assert", "ok" if ok else "bad", ok, detail))
+
+
+def write_png_ex(path, width, height, colour_type, bit_depth, rows, palette=None):
+    """Write a PNG in an arbitrary colour type / bit depth (no Pillow needed)."""
+    body = [_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, bit_depth,
+                                        colour_type, 0, 0, 0))]
+    if palette is not None:
+        body.append(_chunk(b"PLTE", palette))
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)  # filter type 0
+        raw.extend(row)
+    body.append(_chunk(b"IDAT", zlib.compress(bytes(raw), 6)))
+    body.append(_chunk(b"IEND", b""))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + b"".join(body))
+
+
+def palette_ui_png(path, bit_depth=8, width=320, height=480, blank=False,
+                   palette_entries=None, index_range=None):
+    """Indexed (colour type 3) screenshot: a palette plus index data."""
+    entries = palette_entries if palette_entries is not None else (1 << bit_depth)
+    span = index_range if index_range is not None else entries
+    palette = bytearray()
+    for i in range(entries):
+        if i == 0:
+            palette.extend((0, 0, 0))
+        else:
+            palette.extend(((i * 37) % 256, (i * 91) % 256, (i * 53) % 256))
+    rows = []
+    for y in range(height):
+        indices = []
+        for x in range(width):
+            if blank:
+                indices.append(0)
+            elif y >= 40 and (y % 24) < 8 and 40 <= x < 280:
+                indices.append(min(span, entries) - 1 if span <= entries else span - 1)
+            else:
+                indices.append(max(1, (y // 7 + x // 11) % span))
+        if bit_depth == 8:
+            rows.append(bytes(indices))
+        else:
+            per_byte = 8 // bit_depth
+            packed = bytearray()
+            for i in range(0, width, per_byte):
+                byte = 0
+                for j in range(per_byte):
+                    byte = (byte << bit_depth) | (indices[i + j] if i + j < width else 0)
+                packed.append(byte)
+            rows.append(bytes(packed))
+    write_png_ex(path, width, height, 3, bit_depth, rows, palette=bytes(palette))
+
+
+def gray_alpha_png(path, blank=False, width=320, height=480):
+    """Grayscale + alpha (colour type 4) screenshot."""
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            if blank:
+                row.extend((0, 255))
+            elif y >= 40 and (y % 24) < 8 and 40 <= x < 280:
+                row.extend((240, 255))
+            else:
+                row.extend((16 + (x + y) % 9, 255))
+        rows.append(bytes(row))
+    write_png_ex(path, width, height, 4, 8, rows)
+
+
+def gray16_png(path, width=320, height=480):
+    """16-bit grayscale (colour type 0) screenshot."""
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            bright = y >= 40 and (y % 24) < 8 and 40 <= x < 280
+            row.extend((245, 0) if bright else (12 + (x + y) % 5, 0))
+        rows.append(bytes(row))
+    write_png_ex(path, width, height, 0, 16, rows)
+
+
+def build_apk(path, with_block=True, data=b"RESOURCES-TABLE-" * 8,
+              entry="resources.arsc"):
+    """Build a minimal but structurally real APK (one stored entry + CD + EOCD).
+
+    With with_block=True an APK Signing Block sits between the entry data and the
+    central directory, exactly where apksigner puts it.
+    """
+    name = entry.encode()
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    local = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 0, crc,
+                        len(data), len(data), len(name), 0) + name + data
+    block = b""
+    if with_block:
+        value = b"\x10" * 32
+        pair = struct.pack("<QI", 4 + len(value), 0x7109871A) + value
+        size = len(pair) + 8 + 16
+        block = (struct.pack("<Q", size) + pair + struct.pack("<Q", size) +
+                 b"APK Sig Block 42")
+    cd = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0, crc,
+                     len(data), len(data), len(name), 0, 0, 0, 0, 0, 0) + name
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd),
+                       len(local) + len(block), 0)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(local + block + cd + eocd)
+    return {"block_size": len(block)}
 
 
 def main():
@@ -401,8 +532,7 @@ def main():
          visual_args(d, man, xml_dir=xd))
 
     # ------------------------------------------------------------------ #
-    # Signature gate (stub apksigner: rc 0 = signed, rc 1 = unsigned/invalid)
-    # ------------------------------------------------------------------ #
+    # Signature gate (stub apksigner whose messages mimic the real tool)
     apk_signed = os.path.join(tmp, "apk", "test-signed.apk")
     apk_unsigned = os.path.join(tmp, "apk", "test-unsigned.apk")
     os.makedirs(os.path.dirname(apk_signed), exist_ok=True)
@@ -412,9 +542,13 @@ def main():
     with open(apk_tampered, "wb") as fh:
         fh.write(b"PK\x03\x04tampered-test-apk")
     signer_ok = os.path.join(tmp, "apk", "apksigner-ok")
-    signer_bad = os.path.join(tmp, "apk", "apksigner-bad")
-    stub_apksigner(signer_ok, 0)
-    stub_apksigner(signer_bad, 1)
+    signer_unsigned = os.path.join(tmp, "apk", "apksigner-unsigned")
+    signer_invalid = os.path.join(tmp, "apk", "apksigner-invalid")
+    signer_unknown = os.path.join(tmp, "apk", "apksigner-unknown")
+    stub_apksigner(signer_ok, "ok")
+    stub_apksigner(signer_unsigned, "unsigned")
+    stub_apksigner(signer_invalid, "invalid")
+    stub_apksigner(signer_unknown, "unknown")
 
     case("30 signed test APK accepted", PASS,
          ["check-apk", "--apk", apk_signed, "--expect", "signed",
@@ -422,15 +556,212 @@ def main():
 
     case("31 unsigned APK rejected by the gate", FAIL,
          ["check-apk", "--apk", apk_unsigned, "--expect", "signed",
-          "--apksigner", signer_bad])
+          "--apksigner", signer_unsigned])
 
     case("32 tampered APK rejected by the gate", FAIL,
          ["check-apk", "--apk", apk_tampered, "--expect", "signed",
-          "--apksigner", signer_bad])
+          "--apksigner", signer_invalid])
 
-    case("33 unsigned APK classified as unsigned", PASS,
+    case("33 genuinely unsigned APK classified as unsigned", PASS,
          ["check-apk", "--apk", apk_unsigned, "--expect", "unsigned",
-          "--apksigner", signer_bad])
+          "--apksigner", signer_unsigned])
+
+    # 34. the same gate must NOT call a digest mismatch "unsigned": case 33 in
+    # the reviewed revision could not tell the two apart, because every non-zero
+    # apksigner exit code became the single verdict "UNSIGNED/INVALID".
+    case("34 digest mismatch classified as invalid, not unsigned", PASS,
+         ["check-apk", "--apk", apk_tampered, "--expect", "invalid",
+          "--apksigner", signer_invalid])
+
+    case("35 digest mismatch is not accepted as unsigned", FAIL,
+         ["check-apk", "--apk", apk_tampered, "--expect", "unsigned",
+          "--apksigner", signer_invalid])
+
+    case("36 unsigned APK is not accepted as invalid", FAIL,
+         ["check-apk", "--apk", apk_unsigned, "--expect", "invalid",
+          "--apksigner", signer_unsigned])
+
+    case("37 uninterpretable apksigner output is NOT VERIFIED", PASS,
+         ["check-apk", "--apk", apk_tampered, "--expect", "not-verified",
+          "--apksigner", signer_unknown])
+
+    case("38 uninterpretable output is not claimed as invalid", FAIL,
+         ["check-apk", "--apk", apk_tampered, "--expect", "invalid",
+          "--apksigner", signer_unknown])
+
+    # ------------------------------------------------------------------ #
+    # PNG colour types: indexed (3) and grayscale+alpha (4)
+    # ------------------------------------------------------------------ #
+    def visual_case(tag, writer, expect, filename="main-api34.png", api="34"):
+        d = evidence_dir(tag)
+        writer(os.path.join(d, "device-pulled", filename))
+        man = os.path.join(tmp, tag, "manifest.json")
+        write_manifest(man, os.path.join(d, "device-pulled"), [filename], api=api)
+        case(tag, expect, visual_args(d, man, api=api))
+
+    visual_case("39 indexed (colour type 3, 8-bit) screenshot accepted",
+                lambda p: palette_ui_png(p, bit_depth=8), PASS)
+    visual_case("40 indexed (colour type 3, 4-bit) screenshot accepted",
+                lambda p: palette_ui_png(p, bit_depth=4), PASS)
+    visual_case("41 fully black indexed screenshot rejected",
+                lambda p: palette_ui_png(p, bit_depth=8, blank=True), FAIL)
+    visual_case("42 indexed PNG without PLTE rejected",
+                lambda p: write_png_ex(p, 320, 480, 3, 8,
+                                       [bytes(320) for _ in range(480)],
+                                       palette=None), FAIL)
+    visual_case("43 indexed PNG with out-of-range palette index rejected",
+                lambda p: palette_ui_png(p, bit_depth=8, palette_entries=4,
+                                        index_range=17), FAIL)
+    visual_case("44 grayscale+alpha (colour type 4) screenshot accepted",
+                lambda p: gray_alpha_png(p), PASS)
+    visual_case("45 fully black grayscale+alpha screenshot rejected",
+                lambda p: gray_alpha_png(p, blank=True), FAIL)
+    visual_case("46 16-bit grayscale (colour type 0) screenshot accepted",
+                lambda p: gray16_png(p), PASS)
+
+    # ------------------------------------------------------------------ #
+    # Mandatory report artefacts: a failed/incomplete report must fail the job
+    # ------------------------------------------------------------------ #
+    def reports(tag, txt="report\n", js=None):
+        d = os.path.join(tmp, "reports", tag)
+        os.makedirs(d, exist_ok=True)
+        if txt is not None:
+            with open(os.path.join(d, "report.txt"), "w", encoding="utf-8") as fh:
+                fh.write(txt)
+        if js is not None:
+            with open(os.path.join(d, "report.json"), "w", encoding="utf-8") as fh:
+                fh.write(js)
+        return d
+
+    good_json = json.dumps({"results": {"signed_apk_accepted": True},
+                            "tampered_apk": {"bytes_changed_total": 1},
+                            "production_signing_verified": False})
+
+    case("47 missing report.json fails the job", FAIL,
+         ["check-report-files", "--dir", reports("nojson", js=None),
+          "--require", "report.txt", "--require", "report.json"])
+
+    case("48 zero-byte report.json fails the job", FAIL,
+         ["check-report-files", "--dir", reports("emptyjson", js=""),
+          "--require", "report.txt", "--require", "report.json"])
+
+    case("49 malformed report.json fails the job", FAIL,
+         ["check-report-files", "--dir", reports("badjson", js='{"results": '),
+          "--require", "report.txt", "--require", "report.json"])
+
+    case("50 empty report.txt fails the job", FAIL,
+         ["check-report-files", "--dir", reports("emptytxt", txt="   \n", js=good_json),
+          "--require", "report.txt", "--require", "report.json"])
+
+    case("51 complete reports with required keys pass", PASS,
+         ["check-report-files", "--dir", reports("good", js=good_json),
+          "--require", "report.txt", "--require", "report.json",
+          "--json-require", "results", "--json-require", "tampered_apk",
+          "--json-false", "production_signing_verified"])
+
+    case("52 report missing a required key fails the job", FAIL,
+         ["check-report-files", "--dir", reports("nokey", js=good_json),
+          "--require", "report.json", "--json-require", "signature_verdicts"])
+
+    case("53 report claiming a production signature fails the job", FAIL,
+         ["check-report-files", "--dir", reports("claims", js=json.dumps(
+             {"results": {}, "production_signing_verified": True})),
+          "--require", "report.json", "--json-false", "production_signing_verified"])
+
+    # ------------------------------------------------------------------ #
+    # Tamper tool: keep the signing block, change exactly one byte
+    # ------------------------------------------------------------------ #
+    TAMPER = os.path.join(os.path.dirname(HERE), "tamper_apk.py")
+    apk_block = os.path.join(tmp, "realtamper", "signed.apk")
+    build_apk(apk_block, with_block=True)
+    tampered_out = os.path.join(tmp, "realtamper", "tampered.apk")
+    tamper_manifest = os.path.join(tmp, "realtamper", "tamper.json")
+    rc, out = run_tool(TAMPER, ["--src", apk_block, "--dst", tampered_out,
+                                "--manifest", tamper_manifest])
+    check("54 tamper tool succeeds on an APK that has a signing block", rc == 0,
+          out[-300:])
+    if rc == 0:
+        before = open(apk_block, "rb").read()
+        after = open(tampered_out, "rb").read()
+        man = json.load(open(tamper_manifest))
+        diff = [k for k, (a, b) in enumerate(zip(before, after)) if a != b]
+        check("55 tamper keeps the APK length identical", len(before) == len(after))
+        check("56 tamper changes exactly one byte",
+              diff == [man["tampered_file_offset"]] and man["bytes_changed_total"] == 1,
+              "diff=%d" % len(diff))
+        b_start = man["signing_block_offset_before"]
+        b_len = man["signing_block_size"] + 8
+        check("57 tamper leaves the signing block byte-identical",
+              after[b_start:b_start + b_len] == before[b_start:b_start + b_len],
+              "block=%d bytes at %d" % (b_len, b_start))
+        check("58 tamper leaves the central directory byte-identical",
+              after[man["central_directory_offset"]:] ==
+              before[man["central_directory_offset"]:])
+        check("59 tamper manifest records block present before and after",
+              man["signing_block_present_before"] is True and
+              man["signing_block_present_after"] is True and
+              man["central_directory_unchanged"] is True)
+        rc2, out2 = run_tool(TAMPER, ["--src", tampered_out,
+                                      "--require-block", "present"])
+        check("60 tampered APK still parses as carrying a signing block",
+              rc2 == 0, out2[-200:])
+
+    no_block_apk = os.path.join(tmp, "realtamper", "unsigned.apk")
+    build_apk(no_block_apk, with_block=False)
+    rc3, out3 = run_tool(TAMPER, ["--src", no_block_apk, "--dst",
+                                  os.path.join(tmp, "realtamper", "nope.apk")])
+    check("61 tamper refuses an APK without a signing block", rc3 == 1, out3[-200:])
+
+    # 62. the reviewed revision's approach: re-zipping with python zipfile drops
+    # the signing block, which is why "apksigner rejected it" proved nothing.
+    import zipfile
+    rewritten = os.path.join(tmp, "realtamper", "rewritten.apk")
+    with zipfile.ZipFile(apk_block) as zin:
+        with zipfile.ZipFile(rewritten, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+    rc4, out4 = run_tool(TAMPER, ["--src", rewritten, "--require-block", "present"])
+    check("62 zipfile re-zip loses the signing block (the old bug)", rc4 == 1,
+          out4[-200:])
+
+    rc5, out5 = run_tool(TAMPER, ["--src", no_block_apk,
+                                  "--require-block", "absent"])
+    check("63 unsigned sample verified as having no signing block", rc5 == 0,
+          out5[-200:])
+
+    # ------------------------------------------------------------------ #
+    # signature_selftest.sh: a failed mandatory output must fail the job
+    # ------------------------------------------------------------------ #
+    SELFTEST = os.path.join(os.path.dirname(HERE), "signature_selftest.sh")
+    with open(SELFTEST, encoding="utf-8") as fh:
+        sh = fh.read()
+    lines = sh.splitlines()
+
+    check("64 selftest aborts on the first failure (set -euo pipefail)",
+          "set -euo pipefail" in sh)
+
+    def last(needle):
+        hits = [k for k, line in enumerate(lines) if needle in line]
+        return hits[-1] if hits else -1
+
+    passed_at = last('echo "signature selftest PASSED')
+    validate_at = last("check-report-files")
+    check("65 PASSED is printed only after check-report-files validated the reports",
+          0 < validate_at < passed_at, "validate=%d passed=%d" % (validate_at, passed_at))
+    tail_after = "\n".join(lines[passed_at:]) if passed_at >= 0 else ""
+    check("66 no failure path after PASSED (no trailing exit 0 mask)",
+          "exit 1" not in tail_after and tail_after.strip().endswith("exit 0"))
+
+    guarded = []
+    for k, line in enumerate(lines):
+        if line.strip().startswith('} > "$OUT/report.txt"') or line.strip() == 'require_file "$OUT/report.json"':
+            nxt = lines[k + 1] if k + 1 < len(lines) else ""
+            guarded.append('require_file "$OUT/report' in nxt or 'require_file "$OUT/report' in line)
+    check("67 every mandatory report write is followed by require_file",
+          len(guarded) >= 2 and all(guarded), "checked=%d" % len(guarded))
+
+    check("68 missing mandatory output aborts instead of warning",
+          "mandatory output is missing" in sh and "mandatory output is empty" in sh)
 
     shutil.rmtree(tmp, ignore_errors=True)
 

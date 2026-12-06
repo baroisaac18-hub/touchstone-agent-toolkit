@@ -442,7 +442,7 @@ jobs:
             echo "### Signature selftest"
             echo "- status: $STATUS"
             echo "- key: throw-away test key generated in this run (no production key, no secret)"
-            echo "- checks: signed test APK accepted; unsigned APK rejected; tampered APK rejected"
+            echo "- checks: signed test APK accepted; unsigned APK rejected with verdict UNSIGNED; tampered APK (signing block preserved) rejected with verdict INVALID or NOT VERIFIED -- never reported as UNSIGNED"
             echo ""
             echo "> This does not verify production signing."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -461,6 +461,8 @@ jobs:
             signature-selftest/test-signed.apk
             signature-selftest/test-unsigned.apk
             signature-selftest/test-tampered.apk
+            signature-selftest/tamper-manifest.json
+            signature-selftest/tampered-classification.txt
           if-no-files-found: warn
           retention-days: 14
 
