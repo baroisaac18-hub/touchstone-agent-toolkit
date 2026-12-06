@@ -238,59 +238,10 @@ jobs:
           profile: pixel_5
           emulator-build: ${{ env.ANDROID_EMULATOR_BUILD }}
           disable-animations: true
-          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-          # NOTE: android-emulator-runner executes this script with /usr/bin/sh (dash),
-          # so bash-only options such as `set -o pipefail` must not be used here.
-          script: |
-            set -e
-            SERIAL=emulator-5554
-            API=${{ matrix.api-level }}
-            PKG=com.marvis.cifixture
-            DEVICE_DIR=/sdcard/Android/data/$PKG/files/additional_test_output/screenshots
-            mkdir -p ci-artifacts/screenshots/runner-captures ci-artifacts/screenshots/device-pulled ci-artifacts/androidTest ci-artifacts/logs
-
-            echo "--- D3: emulator must prove boot_completed=1 ---"
-            python3 ci/verify_evidence.py check-boot --serial "$SERIAL" --timeout 420
-            echo "emulator_build=$(adb -s $SERIAL shell getprop ro.boot.qemu.avd_name 2>/dev/null || echo unknown)"
-            adb -s $SERIAL shell getprop ro.build.version.sdk
-            adb -s $SERIAL shell getprop ro.build.version.release
-
-            echo "--- runner-side visual capture (proves the emulator rendered something) ---"
-            adb -s $SERIAL exec-out screencap -p > ci-artifacts/screenshots/runner-captures/pre-tests-api${API}.png
-            stat -c '%n %s bytes' ci-artifacts/screenshots/runner-captures/pre-tests-api${API}.png
-
-            set +e
-            ./gradlew :app:connectedDebugAndroidTest --stacktrace --no-daemon
-            TEST_RC=$?
-            set -e
-            echo "gradle_connected_test_rc=$TEST_RC"
-
-            echo "--- pull device screenshots via ADB (in-test capture is not artifact delivery) ---"
-            PULL_LOG=ci-artifacts/logs/adb-pull-api${API}.txt
-            {
-              echo "device_dir=$DEVICE_DIR"
-              if adb -s $SERIAL shell test -d "$DEVICE_DIR"; then
-                echo "device_dir_present=yes"
-                adb -s $SERIAL shell ls -l "$DEVICE_DIR" || echo "(ls failed)"
-                if adb -s $SERIAL pull "$DEVICE_DIR/." ci-artifacts/screenshots/device-pulled > /dev/null 2>&1; then
-                  echo "adb_pull=ok"
-                else
-                  echo "adb_pull=failed rc=$?, falling back to tar stream"
-                  adb -s $SERIAL exec-out "cd $DEVICE_DIR && tar -cf - ." > ci-artifacts/logs/device-shots-api${API}.tar
-                  tar -xf ci-artifacts/logs/device-shots-api${API}.tar -C ci-artifacts/screenshots/device-pulled
-                  echo "tar_fallback_extracted=yes"
-                fi
-              else
-                echo "device_dir_present=no (test did not write to externalFilesDir/screenshots)"
-              fi
-            } | tee "$PULL_LOG"
-
-            echo "pulled PNGs:"
-            find ci-artifacts/screenshots/device-pulled -name '*.png' -printf '%p %s bytes\n' || true
-
-            adb -s $SERIAL exec-out screencap -p > ci-artifacts/screenshots/runner-captures/post-tests-api${API}.png || echo "post-test capture failed"
-
-            exit $TEST_RC
+          # android-emulator-runner executes this script line by line via `sh -c` (dash), so
+          # shell variables do not persist and bash options are unavailable: the whole
+          # sequence lives in ci/run_instrumentation.sh and is invoked as one command.
+          script: bash ci/run_instrumentation.sh ${{ matrix.api-level }}
 
       - name: Collect instrumentation XML (D6)
         if: always()
