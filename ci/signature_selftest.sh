@@ -199,9 +199,20 @@ match = re.search(pattern + r"\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31})", text)
 print(match.group(1).replace(":", "").lower() if match else "")
 PY
 }
-KEYSTORE_CERT_SHA256="$(extract_sha "$OUT/test-key-info.txt" "SHA-?256\s*\)?:")"
+# The fingerprint is taken from the certificate itself, not from the textual listing:
+# `keytool -list` prints the value before the algorithm ("... (SHA-256)") and `-list -v`
+# prints it under a locale/version dependent heading, so parsing text is not reproducible.
+# apksigner's "certificate SHA-256 digest" is the digest of the DER certificate, which is
+# exactly what `keytool -exportcert | sha256sum` computes.
+KEYSTORE_CERT_DER="$OUT/test-key-der.bin"
+if ! keytool -exportcert -alias citest -keystore "$KEYSTORE" -storepass "$KS_PASS" \
+     -file "$KEYSTORE_CERT_DER" 2>"$OUT/keytool-exportcert.err"; then
+  cat "$OUT/keytool-exportcert.err" >&2
+  fail "keytool could not export the test certificate, so its identity cannot be proven"
+fi
+KEYSTORE_CERT_SHA256="$(sha256sum "$KEYSTORE_CERT_DER" | cut -d' ' -f1)"
 if [ -z "$KEYSTORE_CERT_SHA256" ]; then
-  fail "the keystore listing carries no SHA-256 fingerprint: the signer identity is unknown"
+  fail "the exported test certificate has no SHA-256 digest: the signer identity is unknown"
 fi
 export TEST_KEY_CERT_SHA256="$KEYSTORE_CERT_SHA256"
 echo "keystore certificate SHA-256: $KEYSTORE_CERT_SHA256"
