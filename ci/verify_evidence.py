@@ -516,6 +516,11 @@ def classify_status(status):
         return "NOT_CHECKED"
     if text.startswith("blocked"):
         return "BLOCKED"
+    # A throw-away test key proves the signing path works, never the production
+    # identity. It gets its own class so it cannot be silently reported as UNKNOWN
+    # and can never be promoted to VERIFIED by accident.
+    if "test key" in text and "verified" in text:
+        return "TEST_KEY_ONLY"
     if "cert" in text and "mismatch" in text:
         return "CERT_MISMATCH"
     if text.startswith("unsigned"):
@@ -1335,7 +1340,7 @@ def cmd_check_gate(args):
     if sig in hard:
         _fail("signature status %r is a failure state (%s): an APK in this state must never "
               "be treated as a release artifact" % (args.signature_status, sig))
-    if sel in {"FAILED", "INVALID", "UNSIGNED"}:
+    if sel in {"FAILED", "INVALID", "UNSIGNED", "UNKNOWN"}:
         _fail("signature selftest status %r is a failure state (%s): the signature gate "
               "itself did not behave" % (args.selftest_status, sel))
     apk_sha = _norm_hex(args.apk_sha256)
@@ -1361,8 +1366,8 @@ def cmd_check_gate(args):
               % (ref, args.signature_status))
         return BLOCKED
     if sel not in {"VERIFIED"}:
-        print("BLOCKED: production ref %r requires a passing signature selftest, got %r"
-              % (ref, args.selftest_status))
+        print("BLOCKED: production ref %r requires a passing signature selftest, got %r (%s)"
+              % (ref, args.selftest_status, sel))
         return BLOCKED
     if args.expect_cert_sha256:
         want = _norm_hex(args.expect_cert_sha256)

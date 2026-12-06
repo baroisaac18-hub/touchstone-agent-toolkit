@@ -1019,6 +1019,15 @@ def main():
     case("R12 an APK hash that is not in the artifacts fails the gate", FAIL,
          ["check-gate", "--signature-status", "VERIFIED", "--selftest-status", "VERIFIED",
           "--apk-sha256", "0" * 64, "--ref", "refs/heads/main", "--artifacts", art])
+    case("R37 a throw-away test key is never accepted as a production signature", BLOCKED,
+         ["check-gate", "--signature-status", "VERIFIED",
+          "--selftest-status", "TEST KEY VERIFIED (not production)",
+          "--expect-cert-sha256", pin, "--cert-sha256", pin] + gate[1:])
+    case("R38 the test-key selftest gets its own status class, not VERIFIED", PASS,
+         ["check-gate", "--ref", "refs/heads/hardening/android-ci-d1-d7",
+          "--signature-status", "NOT CHECKED (release job not run)",
+          "--selftest-status", "TEST KEY VERIFIED (not production)"],
+         env_extra=GITENV)
     case("R13 a feature branch reports NOT CHECKED without failing", PASS,
          ["check-gate", "--ref", "refs/heads/hardening/android-ci-d1-d7",
           "--signature-status", "NOT CHECKED (release job not run)",
