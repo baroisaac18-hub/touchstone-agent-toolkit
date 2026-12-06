@@ -79,7 +79,9 @@ keytool -genkeypair -v \
   -alias citest -keyalg RSA -keysize 2048 -validity 1 \
   -dname "CN=CI TEST KEY NOT PRODUCTION, OU=ci-selftest, O=marvis-fixture, L=none, ST=none, C=ZZ" \
   || fail "keytool could not generate the throw-away test key"
-keytool -list -keystore "$KEYSTORE" -storepass "$KS_PASS" > "$OUT/test-key-info.txt" \
+# -v is required: the short listing prints the fingerprint value first and the algorithm
+# in trailing parentheses ("... (SHA-256)"), so a "SHA256:" prefix match finds nothing.
+keytool -list -v -keystore "$KEYSTORE" -storepass "$KS_PASS" > "$OUT/test-key-info.txt" \
   || fail "keytool could not list the throw-away test key"
 echo "NOTE: this key exists only for this run and is not a production key." \
   >> "$OUT/test-key-info.txt"
@@ -197,7 +199,7 @@ match = re.search(pattern + r"\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31})", text)
 print(match.group(1).replace(":", "").lower() if match else "")
 PY
 }
-KEYSTORE_CERT_SHA256="$(extract_sha "$OUT/test-key-info.txt" "SHA-?256:")"
+KEYSTORE_CERT_SHA256="$(extract_sha "$OUT/test-key-info.txt" "SHA-?256\s*\)?:")"
 if [ -z "$KEYSTORE_CERT_SHA256" ]; then
   fail "the keystore listing carries no SHA-256 fingerprint: the signer identity is unknown"
 fi

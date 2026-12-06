@@ -289,26 +289,16 @@ jobs:
             --expect-api ${{ matrix.api-level }} \
             --min-files 1
 
-      - name: Upload instrumentation reports (screenshots excluded so no PNG is archived twice)
+      - name: Upload per-API evidence (D3, one tree per API, nothing shared)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: instrumentation-reports-api${{ matrix.api-level }}
-          # The screenshots live in their own artifact. Uploading ci-artifacts here as
-          # well archived every PNG a second time, which inflated screenshot_count.
-          path: |
-            ci-artifacts/api${{ matrix.api-level }}
-            !ci-artifacts/api${{ matrix.api-level }}/screenshots
-            !ci-artifacts/api${{ matrix.api-level }}/screenshots/**
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: instrumentation-screenshots-api${{ matrix.api-level }}
-          path: ci-artifacts/api${{ matrix.api-level }}/screenshots
+          name: instrumentation-evidence-api${{ matrix.api-level }}
+          # Archive the ci-artifacts root, not ci-artifacts/api<N>: upload-artifact strips
+          # the given directory, so uploading the api<N> directory itself dropped the
+          # "api26/" / "api34/" prefix and let one API overwrite the other after download.
+          # One artifact per API also keeps every PNG in exactly one archive.
+          path: ci-artifacts
           if-no-files-found: error
           retention-days: 14
 
