@@ -873,6 +873,22 @@ def main():
          ["check-report-files", "--dir", rd, "--require", "report.json",
           "--json-key", "results"])
 
+    # ------------------------------------------------------------------ #
+    # the selftest may not assert "rejected" by exit code alone
+    # ------------------------------------------------------------------ #
+    q = chr(34)
+    by_exit_only = (q + " 1 signed" in sh) and (
+        "test-unsigned.apk" + q + "  1 signed" in sh
+        or "test-tampered.apk" + q + "  1 signed" in sh)
+    check("83 broken samples are no longer asserted by exit code with --expect signed",
+          not by_exit_only, "unsigned/tampered must be asserted on the verdict")
+
+    check("84 the unsigned sample is asserted with --expect unsigned",
+          'expect_rc "unsigned_classified" "$OUT/test-unsigned.apk" 0 unsigned' in sh)
+
+    check("85 the tampered sample is asserted with --expect tampered (INVALID required)",
+          'expect_rc "tampered_rejected"   "$OUT/test-tampered.apk" 0 tampered' in sh)
+
     shutil.rmtree(tmp, ignore_errors=True)
 
     width = max(len(r[0]) for r in results)

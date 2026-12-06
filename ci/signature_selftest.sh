@@ -173,11 +173,14 @@ expect_rc() {  # name apk expected_exit expect_flag
 
 # Hard assertions: the signed APK is accepted, and both broken samples are
 # rejected by the same gate.
-expect_rc "signed_accepted"    "$OUT/test-signed.apk"    0 signed
-expect_rc "unsigned_rejected"  "$OUT/test-unsigned.apk"  1 signed
-expect_rc "tampered_rejected"  "$OUT/test-tampered.apk"  1 signed
-# The genuinely unsigned sample must also be *classified* as unsigned.
+expect_rc "signed_accepted"     "$OUT/test-signed.apk"   0 signed
+# The unsigned sample must be refused by apksigner *and* classified UNSIGNED.
+# A bare non-zero exit code is not evidence -- that was the reviewed defect.
 expect_rc "unsigned_classified" "$OUT/test-unsigned.apk" 0 unsigned
+# The tampered sample must still carry a signature, so the assertion is
+# "tampered": rc!=0 AND verdict INVALID. UNSIGNED (the test destroyed the
+# signing block) or NOT VERIFIED (cause unprovable) both fail this line.
+expect_rc "tampered_rejected"   "$OUT/test-tampered.apk" 0 tampered
 
 # The tampered sample: its rejection is asserted above. Whether the classifier
 # can name the reason (INVALID) is recorded separately. The reviewed revision
@@ -254,9 +257,8 @@ report = {
         "tampered_apk_verdict": tampered_verdict,
         "verdicts_are_distinct": (unsigned_verdict == "UNSIGNED"
                                   and tampered_verdict == "INVALID"),
-        "unsigned_apk_rejected": rcs.get("unsigned_rejected") == "1",
-        "tampered_apk_rejected": rcs.get("tampered_rejected") == "1",
-        "unsigned_apk_classified_as_unsigned": rcs.get("unsigned_classified") == "0",
+        "unsigned_apk_rejected_and_classified": rcs.get("unsigned_classified") == "0",
+        "tampered_apk_rejected_on_signature": rcs.get("tampered_rejected") == "0",
     },
     "signature_verdicts": {
         "test-signed.apk": "SIGNED",
