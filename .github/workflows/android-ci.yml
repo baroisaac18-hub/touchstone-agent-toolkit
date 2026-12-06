@@ -1,7 +1,32 @@
 name: android-ci
 
-# Stage chain (see core/ci-pipeline.md):
-# source change -> gradle build -> unit tests -> emulator -> instrumentation -> reports -> artifacts -> agent reads back
+# =============================================================================
+# SCOPE (D4)
+# -----------------------------------------------------------------------------
+# This workflow is a TEMPLATE. It is authored in the governance package but it
+# only runs inside a repository that actually contains an Android application
+# (settings.gradle + gradlew + app/ module). It is NOT runnable in the
+# governance repository itself, which has no Android project, and no attempt is
+# made here to fake that (the `Verify Android project present` step fails fast
+# with an explicit message instead of producing a hollow green run).
+#
+# Copy target:  <android-app-repo>/.github/workflows/android-ci.yml
+# Required in the target repo:
+#   - settings.gradle(.kts), gradlew (+ executable bit), app/ (or the module
+#     referenced by :app tasks), app/src/main/AndroidManifest.xml
+#   - gradle/wrapper/gradle-wrapper.properties pinning the Gradle version
+#   - androidTest source with a runner declared (testInstrumentationRunner)
+#   - ci/verify_evidence.py  (copied verbatim from this repository)
+#   - a Linux runner with KVM available for x86_64 emulators
+# See docs/CI-SCOPE.md for the full prerequisite list.
+#
+# Evidence rules bound to this workflow:
+#   - a green job is not a test result; counts come from parsed JUnit XML only
+#   - every claim is bound to head_sha + run_id + workflow_ref
+#   - missing / empty / failing evidence fails the run (never `warn`)
+#   - BLOCKED (missing capability) is reported as BLOCKED, never as PASS
+#   - visual PASS requires real PNG bytes inside the uploaded artifact
+# =============================================================================
 
 on:
   push:
@@ -11,34 +36,106 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
+# D7: least privilege at workflow level; every job narrows it explicitly.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
+  # D3: pinned toolchain instead of floating versions.
+  JAVA_VERSION: "17"
+  GRADLE_VERSION: "8.7"
+  BUILD_TOOLS_VERSION: "34.0.0"
+  ANDROID_EMULATOR_BUILD: "12414864"
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
   GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.daemon=false"
 
 jobs:
-  build:
-    name: gradle-build-and-unit-tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+  # ---------------------------------------------------------------------------
+  # Guard self-test: proves the evidence gates actually reject bad evidence.
+  # Runs the negative/positive suite from ci/tests/run_cases.py in CI.
+  # ---------------------------------------------------------------------------
+  guard-selftest:
+    name: guard-selftest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Evidence guards must reject missing/empty/failing evidence
+        run: |
+          python3 --version
+          python3 ci/tests/run_cases.py
+
+  build:
+    name: gradle-build-and-unit-tests
+    needs: guard-selftest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
           fetch-depth: 1
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: ${{ env.JAVA_VERSION }}
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
-      - name: Show toolchain
+      - name: Verify Android project present (template precondition)
         run: |
-          java -version
-          ./gradlew --version
+          missing=""
+          [ -f settings.gradle ] || [ -f settings.gradle.kts ] || missing="$missing settings.gradle"
+          [ -x ./gradlew ] || missing="$missing gradlew(executable)"
+          [ -d app ] || missing="$missing app/"
+          [ -f app/src/main/AndroidManifest.xml ] || missing="$missing app/src/main/AndroidManifest.xml"
+          if [ -n "$missing" ]; then
+            echo "::error title=BLOCKED - not an Android project::$missing"
+            echo "BLOCKED: this repository does not contain an Android application."
+            echo "This workflow is a template; copy it into the target Android repo (see docs/CI-SCOPE.md)."
+            exit 1
+          fi
+          echo "android project layout OK"
+
+      - name: Record toolchain versions (D3)
+        run: |
+          mkdir -p ci-artifacts/toolchain
+          OUT=ci-artifacts/toolchain/toolchain.txt
+          {
+            echo "java_version_requested=$JAVA_VERSION"
+            echo "gradle_version_requested=$GRADLE_VERSION"
+            echo "build_tools_requested=$BUILD_TOOLS_VERSION"
+            echo "emulator_build_requested=$ANDROID_EMULATOR_BUILD"
+            echo "runner_image=$ImageOS $ImageVersion"
+            echo "--- java -version ---"
+            java -version 2>&1
+            echo "--- gradle --version ---"
+            gradle --version 2>&1 || ./gradlew --version 2>&1
+            echo "--- android sdk ($ANDROID_SDK_ROOT) ---"
+            ls "$ANDROID_SDK_ROOT" 2>&1 || echo "missing: $ANDROID_SDK_ROOT"
+            echo "--- build-tools ---"
+            ls "$ANDROID_SDK_ROOT/build-tools" 2>&1 || echo "missing: build-tools"
+            echo "--- platform-tools / adb ---"
+            adb version 2>&1 || echo "adb not on PATH"
+            echo "--- cmdline-tools ---"
+            ls "$ANDROID_SDK_ROOT/cmdline-tools" 2>&1 || echo "missing: cmdline-tools"
+          } | tee "$OUT"
+          grep -q "android sdk" "$OUT"
 
       - name: Assemble debug
         run: ./gradlew :app:assembleDebug --stacktrace --no-daemon
@@ -46,21 +143,32 @@ jobs:
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace --no-daemon
 
-      - name: Collect unit test XML
+      - name: "Collect unit test XML (D6 - no swallowed errors, manifest recorded)"
         if: always()
         run: |
-          mkdir -p ci-artifacts/unit
-          find . -path "*/test-results/*" -name "*.xml" -exec cp --parents {} ci-artifacts/unit/ \; || true
+          mkdir -p ci-artifacts/unit ci-artifacts/reports
+          python3 ci/verify_evidence.py collect \
+            --dest ci-artifacts/unit \
+            --label unit-tests \
+            --pattern "app/build/test-results/**/*.xml" \
+            --min-files 1
+          if [ -d app/build/reports/tests ]; then
+            cp -r app/build/reports/tests ci-artifacts/reports/tests
+          else
+            echo "missing: app/build/reports/tests (html report not generated)"
+          fi
+
+      - name: "Verify unit test evidence (D1: zero tests / failures fail the job)"
+        if: always()
+        run: python3 ci/verify_evidence.py check-tests --dir ci-artifacts/unit --min-tests 1
 
       - name: Upload unit test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-reports
-          path: |
-            ci-artifacts/unit
-            app/build/reports/tests
-          if-no-files-found: warn
+          path: ci-artifacts
+          if-no-files-found: error
           retention-days: 14
 
       - name: Upload debug APK
@@ -69,14 +177,16 @@ jobs:
         with:
           name: debug-apk
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
 
   instrumentation:
     name: instrumentation-api${{ matrix.api-level }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -84,110 +194,260 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 1
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: ${{ env.JAVA_VERSION }}
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
-      - name: Enable KVM
+      - name: Enable KVM group perms
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Instrumentation tests on emulator
+      - name: "Assert KVM present (D3 - a udev rule is not proof of KVM)"
+        run: |
+          echo "--- cpu virtualization flags ---"
+          grep -Ec '(vmx|svm)' /proc/cpuinfo || true
+          if [ ! -c /dev/kvm ]; then
+            echo "::error title=BLOCKED::/dev/kvm is missing: no hardware acceleration, x86_64 emulator cannot boot with acceptable reliability. Result is BLOCKED, not PASS."
+            ls -l /dev/kvm 2>&1 || true
+            exit 1
+          fi
+          ls -l /dev/kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ] || {
+            echo "::error title=BLOCKED::/dev/kvm exists but is not accessible to the runner user (udev rule alone is not proof)."
+            exit 1
+          }
+          echo "KVM device present and accessible"
+
+      - name: Instrumentation tests + ADB screenshot pull
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: x86_64
           profile: pixel_5
+          emulator-build: ${{ env.ANDROID_EMULATOR_BUILD }}
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-          script: ./gradlew :app:connectedDebugAndroidTest --stacktrace --no-daemon
+          script: |
+            set -eo pipefail
+            SERIAL=emulator-5554
+            API=${{ matrix.api-level }}
+            PKG=com.marvis.cifixture
+            DEVICE_DIR=/sdcard/Android/data/$PKG/files/additional_test_output/screenshots
+            mkdir -p ci-artifacts/screenshots/runner-captures ci-artifacts/screenshots/device-pulled ci-artifacts/androidTest ci-artifacts/logs
 
-      - name: Collect instrumentation XML + screenshots
+            echo "--- D3: emulator must prove boot_completed=1 ---"
+            python3 ci/verify_evidence.py check-boot --serial "$SERIAL" --timeout 420
+            echo "emulator_build=$(adb -s $SERIAL shell getprop ro.boot.qemu.avd_name 2>/dev/null || echo unknown)"
+            adb -s $SERIAL shell getprop ro.build.version.sdk
+            adb -s $SERIAL shell getprop ro.build.version.release
+
+            echo "--- runner-side visual capture (proves the emulator rendered something) ---"
+            adb -s $SERIAL exec-out screencap -p > ci-artifacts/screenshots/runner-captures/pre-tests-api${API}.png
+            stat -c '%n %s bytes' ci-artifacts/screenshots/runner-captures/pre-tests-api${API}.png
+
+            set +e
+            ./gradlew :app:connectedDebugAndroidTest --stacktrace --no-daemon
+            TEST_RC=$?
+            set -e
+            echo "gradle_connected_test_rc=$TEST_RC"
+
+            echo "--- pull device screenshots via ADB (in-test capture is not artifact delivery) ---"
+            PULL_LOG=ci-artifacts/logs/adb-pull-api${API}.txt
+            {
+              echo "device_dir=$DEVICE_DIR"
+              if adb -s $SERIAL shell test -d "$DEVICE_DIR"; then
+                echo "device_dir_present=yes"
+                adb -s $SERIAL shell ls -l "$DEVICE_DIR"
+                if adb -s $SERIAL pull "$DEVICE_DIR/." ci-artifacts/screenshots/device-pulled > /dev/null 2>&1; then
+                  echo "adb_pull=ok"
+                else
+                  echo "adb_pull=failed rc=$?, falling back to tar stream"
+                  adb -s $SERIAL exec-out "cd $DEVICE_DIR && tar -cf - ." > ci-artifacts/logs/device-shots-api${API}.tar
+                  tar -xf ci-artifacts/logs/device-shots-api${API}.tar -C ci-artifacts/screenshots/device-pulled
+                  echo "tar_fallback_extracted=yes"
+                fi
+              else
+                echo "device_dir_present=no (test did not write to externalFilesDir/screenshots)"
+              fi
+            } | tee "$PULL_LOG"
+
+            echo "pulled PNGs:"
+            find ci-artifacts/screenshots/device-pulled -name '*.png' -printf '%p %s bytes\n' || true
+
+            adb -s $SERIAL exec-out screencap -p > ci-artifacts/screenshots/runner-captures/post-tests-api${API}.png || echo "post-test capture failed"
+
+            exit $TEST_RC
+
+      - name: Collect instrumentation XML (D6)
         if: always()
         run: |
-          mkdir -p ci-artifacts/androidTest
-          find . -path "*androidTest-results*" -name "*.xml" -exec cp --parents {} ci-artifacts/androidTest/ \; || true
-          find . -path "*screenshots*" -name "*.png" -exec cp --parents {} ci-artifacts/androidTest/ \; || true
+          mkdir -p ci-artifacts/androidTest ci-artifacts/reports
+          python3 ci/verify_evidence.py collect \
+            --dest ci-artifacts/androidTest \
+            --label instrumentation \
+            --pattern "app/build/outputs/androidTest-results/**/*.xml" \
+            --pattern "app/build/outputs/androidTest-results/connected/**/*.xml"
+          if [ -d app/build/reports/androidTests ]; then
+            cp -r app/build/reports/androidTests ci-artifacts/reports/androidTests-api${{ matrix.api-level }}
+          else
+            echo "missing: app/build/reports/androidTests (html report not generated)"
+          fi
+
+      - name: Verify instrumentation tests (D1)
+        if: always()
+        run: python3 ci/verify_evidence.py check-tests --dir ci-artifacts/androidTest --min-tests 1
+
+      - name: Verify visual evidence is real and reached the runner (D1 + visual gate)
+        if: always()
+        run: |
+          python3 ci/verify_evidence.py check-screenshots \
+            --dir ci-artifacts/screenshots \
+            --min-files 1 \
+            --min-bytes 1000 \
+            --require-subdir device-pulled
 
       - name: Upload instrumentation reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: instrumentation-reports-api${{ matrix.api-level }}
-          path: |
-            ci-artifacts/androidTest
-            app/build/reports/androidTests
-          if-no-files-found: warn
+          path: ci-artifacts
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: instrumentation-screenshots-api${{ matrix.api-level }}
+          path: ci-artifacts/screenshots
+          if-no-files-found: error
           retention-days: 14
 
   release:
     name: release-artifact
     needs: [build, instrumentation]
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      signature_status: ${{ steps.sig.outputs.status }}
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 1
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: ${{ env.JAVA_VERSION }}
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
       - name: Assemble release
         run: ./gradlew :app:assembleRelease --stacktrace --no-daemon
 
-      - name: Hash the artifact
-        id: hash
+      - name: Classify signature with apksigner (D5)
+        id: sig
         run: |
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
-          echo "apk_size=$(stat -c %s "$APK")" >> "$GITHUB_OUTPUT"
-          sha256sum "$APK" | tee checksums.txt
-          echo "apk_sha256=$(cut -d' ' -f1 checksums.txt)" >> "$GITHUB_OUTPUT"
+          set +e
+          APK=$(ls app/build/outputs/apk/release/*.apk 2>/dev/null | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "status=NO APK"; echo "status=NO APK" >> "$GITHUB_OUTPUT"; echo "no release apk produced"; exit 1
+          fi
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          SIGNER="$BT/apksigner"
+          [ -x "$SIGNER" ] || SIGNER=$(command -v apksigner)
+          if [ -z "$SIGNER" ] || [ ! -x "$SIGNER" ]; then
+            STATUS="NOT VERIFIED (apksigner unavailable)"
+          else
+            "$SIGNER" verify --print-certs "$APK" > apksigner-report.txt 2>&1
+            if [ $? -eq 0 ]; then STATUS="VERIFIED"; else STATUS="UNSIGNED / NOT VERIFIED"; fi
+          fi
+          echo "apk=$APK"
+          echo "signature_status=$STATUS"
+          {
+            echo "### Release artifact"
+            echo "- head_sha: ${GITHUB_SHA}"
+            echo "- run_id: ${GITHUB_RUN_ID}"
+            echo "- workflow_ref: ${GITHUB_WORKFLOW_REF}"
+            echo "- apk: $APK"
+            echo "- size: $(stat -c %s "$APK") bytes"
+            echo "- sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
+            echo "- signature: $STATUS"
+            echo ""
+            echo "> An unsigned or unverified APK is NOT a trusted release artifact."
+          } | tee signature-status.txt
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          sha256sum "$APK" > checksums.txt
 
-      - name: Upload release APK + checksums
+      - name: Upload signed release APK (only when signature is cryptographically verified)
+        if: steps.sig.outputs.status == 'VERIFIED'
         uses: actions/upload-artifact@v4
         with:
-          name: release-apk
+          name: release-apk-signed
           path: |
             app/build/outputs/apk/release/*.apk
             checksums.txt
+            signature-status.txt
+            apksigner-report.txt
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Release summary
+      - name: Upload unsigned release APK (explicitly not releasable)
+        if: steps.sig.outputs.status != 'VERIFIED'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk-unsigned-do-not-release
+          path: |
+            app/build/outputs/apk/release/*.apk
+            checksums.txt
+            signature-status.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Fail on tag when the artifact is not verifiably signed
+        if: steps.sig.outputs.status != 'VERIFIED' && startsWith(github.ref, 'refs/tags/v')
         run: |
-          {
-            echo "### Release artifact"
-            echo "- head_sha: ${{ github.sha }}"
-            echo "- path: ${{ steps.hash.outputs.apk_path }}"
-            echo "- size: ${{ steps.hash.outputs.apk_size }} bytes"
-            echo "- sha256: ${{ steps.hash.outputs.apk_sha256 }}"
-            echo "- signature: NOT CHECKED by this job (see core/ci-pipeline.md)"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=NOT VERIFIED::release APK signature status = ${{ steps.sig.outputs.status }}; refusing to publish a tag with an unverified APK."
+          exit 1
+
+      - name: Warn on branch when the artifact is not verifiably signed
+        if: steps.sig.outputs.status != 'VERIFIED' && !startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "::warning title=NOT VERIFIED::signature status = ${{ steps.sig.outputs.status }}; artifact is named release-apk-unsigned-do-not-release and must not be treated as a trusted release."
 
   report:
     name: merge-and-summarize
-    needs: [build, instrumentation, release]
+    needs: [guard-selftest, build, instrumentation, release]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      SIGNATURE_STATUS: ${{ needs.release.outputs.signature_status || 'NOT CHECKED (release job not run)' }}
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 1
 
       - uses: actions/download-artifact@v4
@@ -195,37 +455,62 @@ jobs:
           path: ci-artifacts
           merge-multiple: true
 
-      - name: Parse JUnit XML into counts
+      - name: Inventory downloaded artifacts (D6)
         run: |
-          python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET, os, json
-          totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "files": 0}
-          failed_ids = []
-          for p in glob.glob("ci-artifacts/**/*.xml", recursive=True):
-              try:
-                  root = ET.parse(p).getroot()
-              except Exception:
-                  continue
-              suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
-              for s in suites:
-                  totals["files"] += 1
-                  for k in ("tests", "failures", "errors", "skipped"):
-                      totals[k] += int(s.get(k, 0) or 0)
-                  for tc in s.findall(".//testcase"):
-                      if tc.find("failure") is not None or tc.find("error") is not None:
-                          failed_ids.append("%s.%s" % (tc.get("classname", "?"), tc.get("name", "?")))
-          totals["failed_cases"] = failed_ids[:50]
-          print(json.dumps(totals, indent=2))
-          open("test-summary.json", "w").write(json.dumps(totals, indent=2))
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
-              fh.write("### Test summary\n")
-              fh.write("```json\n%s\n```\n" % json.dumps(totals, indent=2))
-              fh.write("\n> Counts come from parsed XML, not from a job badge.\n")
-          PY
+          echo "--- artifacts on disk ---"
+          find ci-artifacts -maxdepth 2 -type d | sort
+          echo "--- counts ---"
+          echo "xml: $(find ci-artifacts -name '*.xml' | wc -l)"
+          echo "png: $(find ci-artifacts -name '*.png' | wc -l)"
+          if [ "$(find ci-artifacts -name '*.png' | wc -l)" -eq 0 ]; then
+            echo "missing: no PNG reached the runner — visual evidence is NOT delivered"
+          fi
 
-      - name: Upload merged summary
+      - name: Bind evidence to this run (D2)
+        run: python3 ci/verify_evidence.py check-env --out run-context.json
+
+      - name: Build test-summary.json from parsed XML (D1 + D2)
+        run: |
+          python3 ci/verify_evidence.py summary \
+            --artifacts ci-artifacts \
+            --out test-summary.json \
+            --require-screenshots
+
+      - name: Refuse a green summary when an upstream job did not succeed (D2)
+        if: always()
+        run: |
+          python3 ci/verify_evidence.py check-upstream \
+            --result guard-selftest=${{ needs.guard-selftest.result }} \
+            --result build=${{ needs.build.result }} \
+            --result instrumentation=${{ needs.instrumentation.result }} \
+            --result release=${{ needs.release.result }} \
+            --allow-skipped release
+
+      - name: Publish summary to the job page
+        if: always()
+        run: |
+          {
+            echo "### Test summary (parsed from JUnit XML)"
+            echo "\`\`\`json"
+            cat test-summary.json
+            echo "\`\`\`"
+            echo ""
+            echo "- head_sha: $GITHUB_SHA"
+            echo "- run_id: $GITHUB_RUN_ID"
+            echo "- workflow_ref: $GITHUB_WORKFLOW_REF"
+            echo "- signature: $SIGNATURE_STATUS"
+            echo ""
+            echo "> Counts come from parsed XML, not from a job badge. Zero tests, empty XML,"
+            echo "> failures or missing screenshots fail this job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test-summary
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-summary
-          path: test-summary.json
+          path: |
+            test-summary.json
+            run-context.json
+          if-no-files-found: error
           retention-days: 30
