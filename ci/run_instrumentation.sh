@@ -49,7 +49,11 @@ adb -s "$SERIAL" exec-out screencap -p > "$SHOTS/runner-captures/pre-tests-api${
 stat -c '%n %s bytes' "$SHOTS/runner-captures/pre-tests-api${API}.png"
 
 echo "=== connected instrumentation tests ==="
-./gradlew :app:connectedDebugAndroidTest --stacktrace --no-daemon
+# AGP >= 8.1 uninstalls the test APKs when the task finishes, which also wipes
+# /sdcard/Android/data/<pkg>. Keep them installed so the PNG written by the test
+# can still be pulled; the emulator is destroyed right after this job anyway.
+./gradlew :app:connectedDebugAndroidTest --stacktrace --no-daemon \
+  -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true
 TEST_RC=$?
 echo "gradle_connected_test_rc=$TEST_RC"
 
