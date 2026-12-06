@@ -239,8 +239,10 @@ jobs:
           emulator-build: ${{ env.ANDROID_EMULATOR_BUILD }}
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          # NOTE: android-emulator-runner executes this script with /usr/bin/sh (dash),
+          # so bash-only options such as `set -o pipefail` must not be used here.
           script: |
-            set -eo pipefail
+            set -e
             SERIAL=emulator-5554
             API=${{ matrix.api-level }}
             PKG=com.marvis.cifixture
@@ -269,7 +271,7 @@ jobs:
               echo "device_dir=$DEVICE_DIR"
               if adb -s $SERIAL shell test -d "$DEVICE_DIR"; then
                 echo "device_dir_present=yes"
-                adb -s $SERIAL shell ls -l "$DEVICE_DIR"
+                adb -s $SERIAL shell ls -l "$DEVICE_DIR" || echo "(ls failed)"
                 if adb -s $SERIAL pull "$DEVICE_DIR/." ci-artifacts/screenshots/device-pulled > /dev/null 2>&1; then
                   echo "adb_pull=ok"
                 else
