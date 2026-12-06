@@ -5,12 +5,15 @@ Each case builds a throw-away evidence tree and asserts the verifier's exit code
 The point of the suite is that the CI gates FAIL (or BLOCK) instead of going green
 when evidence is missing, empty or contradictory.
 """
+import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERIFIER = os.path.join(os.path.dirname(HERE), "verify_evidence.py")
@@ -43,6 +46,113 @@ def case(name, expectation, args, env_extra=None):
     ok = code == expectation
     results.append((name, expectation, code, ok, out.splitlines()[-1] if out else ""))
     return ok
+
+
+def _chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data +
+            struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def write_png(path, width, height, pixel, colour_type=2, channels=3):
+    """Write an 8-bit PNG without Pillow (the runner image has no PIL guarantee)."""
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter type 0
+        for x in range(width):
+            raw.extend(pixel(x, y))
+    body = b"".join([
+        _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour_type, 0, 0, 0)),
+        _chunk(b"IDAT", zlib.compress(bytes(raw), 6)),
+        _chunk(b"IEND", b""),
+    ])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + body)
+
+
+def black_png(path, width=320, height=480):
+    write_png(path, width, height, lambda x, y: (0, 0, 0))
+
+
+def near_black_png(path, width=320, height=480):
+    # almost black with faint noise: non-uniform, yet nothing is rendered
+    write_png(path, width, height, lambda x, y: ((x * y) % 6, (x + y) % 5, (x ^ y) % 7))
+
+
+def dark_ui_png(path, width=320, height=480):
+    """A legitimate dark UI: dark background + bright text lines.
+
+    This must NOT be rejected: "dark" is not the same as "blank".
+    """
+    def px(x, y):
+        if y >= 40 and (y % 24) < 8 and 40 <= x < 280:
+            return (240, 240, 240)
+        return (16, 16, 18)
+    write_png(path, width, height, px)
+
+
+def light_ui_png(path, width=320, height=480, shift=0):
+    def px(x, y):
+        if y >= 20 and (y % 30) < 6 and 20 <= x < 300:
+            return (10, 10, 10)
+        return (240 - ((x + y + shift) % 12), 240, 245)
+    write_png(path, width, height, px)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+SHA = "7a5e5918474ed315abf0808e131c1f51f5a54e46"
+RUN_ID = "47659015388"
+
+
+def write_manifest(path, directory, names, api="34", head_sha=SHA, run_id=RUN_ID,
+                   test_class="com.marvis.cifixture.SmokeTest",
+                   test_method="launchActivityAndCaptureScreenshot"):
+    files = []
+    for name in names:
+        p = os.path.join(directory, name)
+        entry = {"name": name}
+        if os.path.isfile(p):
+            entry["bytes"] = os.path.getsize(p)
+            entry["sha256"] = sha256(p)
+        else:
+            entry["bytes"] = 12345
+            entry["sha256"] = "0" * 64
+        files.append(entry)
+    man = {"head_sha": head_sha, "run_id": run_id, "workflow_ref": "wf@ref",
+           "api_level": int(api), "sdk_int": api, "serial": "emulator-5554",
+           "test_class": test_class, "test_method": test_method,
+           "capture_api": "UiAutomation.takeScreenshot", "files": files}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(man, fh, indent=2)
+
+
+def visual_args(d, manifest, api="34", xml_dir=None, min_files=1):
+    args = ["check-visual", "--dir", d, "--manifest", manifest,
+            "--expect-sha", SHA, "--expect-run-id", RUN_ID, "--expect-api", api,
+            "--min-files", str(min_files)]
+    if xml_dir:
+        args += ["--xml-dir", xml_dir]
+    return args
+
+
+def stub_apksigner(path, rc):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n")
+        if rc == 0:
+            fh.write('echo "Verifies"\n')
+            fh.write('echo "Verified using v2 scheme (APK Signature Scheme v2): true"\n')
+        else:
+            fh.write('echo "DOES NOT VERIFY"\n')
+        fh.write("exit %d\n" % rc)
+    os.chmod(path, 0o755)
 
 
 def main():
@@ -153,6 +263,174 @@ def main():
     case("15 collect with min-files not met", FAIL,
          ["collect", "--dest", os.path.join(tmp, "collected"), "--label", "unit",
           "--pattern", os.path.join(tmp, "nothing", "*.xml"), "--min-files", "1"])
+
+    # ------------------------------------------------------------------ #
+    # Visual gate: pixel content, device origin, binding to test/API/SHA/run
+    # ------------------------------------------------------------------ #
+    def evidence_dir(tag):
+        d = os.path.join(tmp, tag, "screenshots")
+        os.makedirs(os.path.join(d, "device-pulled"), exist_ok=True)
+        os.makedirs(os.path.join(d, "runner-captures"), exist_ok=True)
+        return d
+
+    def xml_with_test(tag, classname="com.marvis.cifixture.SmokeTest",
+                      name="launchActivityAndCaptureScreenshot"):
+        p = os.path.join(tmp, tag, "androidTest", "TEST-Smoke.xml")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write('<testsuite name="SmokeTest" tests="1" failures="0" errors="0" '
+                     'skipped="0">\n')
+            fh.write('  <testcase classname="%s" name="%s"/>\n</testsuite>\n'
+                     % (classname, name))
+        return os.path.dirname(p)
+
+    # 16. fully black screenshot inside device-pulled with a valid manifest
+    d = evidence_dir("black")
+    black_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    write_manifest(os.path.join(tmp, "black", "manifest.json"),
+                   os.path.join(d, "device-pulled"), ["main-api34.png"])
+    case("16 fully black screenshot rejected", FAIL,
+         visual_args(d, os.path.join(tmp, "black", "manifest.json")))
+
+    # 17. near-black noise (non-uniform, still no rendered UI) rejected
+    d = evidence_dir("nearblack")
+    near_black_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    write_manifest(os.path.join(tmp, "nearblack", "manifest.json"),
+                   os.path.join(d, "device-pulled"), ["main-api34.png"])
+    case("17 near-black screenshot rejected", FAIL,
+         visual_args(d, os.path.join(tmp, "nearblack", "manifest.json")))
+
+    # 18. legitimate DARK UI must be accepted (dark is not blank)
+    d = evidence_dir("darkui")
+    dark_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    write_manifest(os.path.join(tmp, "darkui", "manifest.json"),
+                   os.path.join(d, "device-pulled"), ["main-api34.png"])
+    case("18 valid dark UI screenshot accepted", PASS,
+         visual_args(d, os.path.join(tmp, "darkui", "manifest.json")))
+
+    # 19. screenshot listed in the manifest but never delivered
+    d = evidence_dir("missingpng")
+    write_manifest(os.path.join(tmp, "missingpng", "manifest.json"),
+                   os.path.join(d, "device-pulled"), ["main-api34.png"])
+    case("19 screenshot missing although listed", FAIL,
+         visual_args(d, os.path.join(tmp, "missingpng", "manifest.json")))
+
+    # 20. only a runner-side capture exists: not device evidence
+    d = evidence_dir("runneronly")
+    light_ui_png(os.path.join(d, "runner-captures", "post-tests-api34.png"))
+    write_manifest(os.path.join(tmp, "runneronly", "manifest.json"),
+                   os.path.join(d, "device-pulled"), [])
+    case("20 runner capture used instead of device screenshot", FAIL,
+         visual_args(d, os.path.join(tmp, "runneronly", "manifest.json")))
+
+    # 21. a runner capture copied into device-pulled is still not device evidence
+    d = evidence_dir("copied")
+    light_ui_png(os.path.join(d, "runner-captures", "post-tests-api34.png"))
+    shutil.copyfile(os.path.join(d, "runner-captures", "post-tests-api34.png"),
+                    os.path.join(d, "device-pulled", "main-api34.png"))
+    write_manifest(os.path.join(tmp, "copied", "manifest.json"),
+                   os.path.join(d, "device-pulled"), ["main-api34.png"])
+    case("21 runner capture renamed into device-pulled", FAIL,
+         visual_args(d, os.path.join(tmp, "copied", "manifest.json")))
+
+    # 22. duplicates must not inflate the screenshot count
+    d = os.path.join(tmp, "dupes", "screenshots")
+    good = os.path.join(tmp, "dupes", "src.png")
+    light_ui_png(good)
+    os.makedirs(d, exist_ok=True)
+    for name in ("main-api34.png", "main-api034.png", "copy-of-main-api34.png"):
+        shutil.copyfile(good, os.path.join(d, name))
+    case("22 three copies of one screenshot, min-files=3", FAIL,
+         ["check-screenshots", "--dir", d, "--min-files", "3", "--min-bytes", "0"])
+
+    # 23. three genuinely different screenshots satisfy min-files=3
+    d = os.path.join(tmp, "distinct", "screenshots")
+    os.makedirs(d, exist_ok=True)
+    for i in range(3):
+        light_ui_png(os.path.join(d, "main-api%d.png" % (30 + i)), shift=i * 5)
+    case("23 three distinct screenshots accepted", PASS,
+         ["check-screenshots", "--dir", d, "--min-files", "3", "--min-bytes", "0"])
+
+    # 24. file changed after the manifest was written
+    d = evidence_dir("altered")
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    man = os.path.join(tmp, "altered", "manifest.json")
+    write_manifest(man, os.path.join(d, "device-pulled"), ["main-api34.png"])
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"), shift=9)
+    case("24 screenshot altered after capture", FAIL, visual_args(d, man))
+
+    # 25. manifest bound to a different run
+    d = evidence_dir("wrongrun")
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    man = os.path.join(tmp, "wrongrun", "manifest.json")
+    write_manifest(man, os.path.join(d, "device-pulled"), ["main-api34.png"],
+                   run_id="11111111111")
+    case("25 manifest bound to another run id", FAIL, visual_args(d, man))
+
+    # 26. manifest bound to a different commit
+    d = evidence_dir("wrongsha")
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    man = os.path.join(tmp, "wrongsha", "manifest.json")
+    write_manifest(man, os.path.join(d, "device-pulled"), ["main-api34.png"],
+                   head_sha="0" * 40)
+    case("26 manifest bound to another commit", FAIL, visual_args(d, man))
+
+    # 27. manifest claims API 34 while the job (and file name) is API 26
+    d = evidence_dir("wrongapi")
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    man = os.path.join(tmp, "wrongapi", "manifest.json")
+    write_manifest(man, os.path.join(d, "device-pulled"), ["main-api34.png"])
+    case("27 manifest/API mismatch", FAIL, visual_args(d, man, api="26"))
+
+    # 28. screenshot must be bound to a testcase that actually ran
+    d = evidence_dir("unbound")
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    man = os.path.join(tmp, "unbound", "manifest.json")
+    write_manifest(man, os.path.join(d, "device-pulled"), ["main-api34.png"])
+    xd = xml_with_test("unbound", name="someOtherTest")
+    case("28 screenshot not tied to an executed test", FAIL,
+         visual_args(d, man, xml_dir=xd))
+
+    # 29. same screenshot, testcase present in the XML: accepted (control)
+    d = evidence_dir("bound")
+    light_ui_png(os.path.join(d, "device-pulled", "main-api34.png"))
+    man = os.path.join(tmp, "bound", "manifest.json")
+    write_manifest(man, os.path.join(d, "device-pulled"), ["main-api34.png"])
+    xd = xml_with_test("bound")
+    case("29 screenshot bound to executed test accepted", PASS,
+         visual_args(d, man, xml_dir=xd))
+
+    # ------------------------------------------------------------------ #
+    # Signature gate (stub apksigner: rc 0 = signed, rc 1 = unsigned/invalid)
+    # ------------------------------------------------------------------ #
+    apk_signed = os.path.join(tmp, "apk", "test-signed.apk")
+    apk_unsigned = os.path.join(tmp, "apk", "test-unsigned.apk")
+    os.makedirs(os.path.dirname(apk_signed), exist_ok=True)
+    open(apk_signed, "wb").write(b"PK\x03\x04signed-test-apk")
+    open(apk_unsigned, "wb").write(b"PK\x03\x04unsigned-test-apk")
+    apk_tampered = os.path.join(tmp, "apk", "test-tampered.apk")
+    with open(apk_tampered, "wb") as fh:
+        fh.write(b"PK\x03\x04tampered-test-apk")
+    signer_ok = os.path.join(tmp, "apk", "apksigner-ok")
+    signer_bad = os.path.join(tmp, "apk", "apksigner-bad")
+    stub_apksigner(signer_ok, 0)
+    stub_apksigner(signer_bad, 1)
+
+    case("30 signed test APK accepted", PASS,
+         ["check-apk", "--apk", apk_signed, "--expect", "signed",
+          "--apksigner", signer_ok, "--report-dir", os.path.join(tmp, "apk", "reports")])
+
+    case("31 unsigned APK rejected by the gate", FAIL,
+         ["check-apk", "--apk", apk_unsigned, "--expect", "signed",
+          "--apksigner", signer_bad])
+
+    case("32 tampered APK rejected by the gate", FAIL,
+         ["check-apk", "--apk", apk_tampered, "--expect", "signed",
+          "--apksigner", signer_bad])
+
+    case("33 unsigned APK classified as unsigned", PASS,
+         ["check-apk", "--apk", apk_unsigned, "--expect", "unsigned",
+          "--apksigner", signer_bad])
 
     shutil.rmtree(tmp, ignore_errors=True)
 

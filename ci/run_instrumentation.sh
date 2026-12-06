@@ -82,6 +82,31 @@ echo "=== pull device screenshots via ADB (in-test capture is not artifact deliv
 echo "pulled PNGs:"
 find "$SHOTS/device-pulled" -maxdepth 1 -name '*.png' -printf '%p %s bytes\n' 2>/dev/null || echo "(none)"
 
+echo "=== bind every device screenshot to test / API / commit / run ==="
+# A PNG is only evidence when it can be traced to the test case that produced it,
+# to this API level, to this commit and to this workflow run.
+mkdir -p ci-artifacts/manifests
+SDK_INT="$(adb -s "$SERIAL" shell getprop ro.build.version.sdk | tr -d '\r')"
+python3 ci/verify_evidence.py manifest \
+  --dir "$SHOTS/device-pulled" \
+  --api "$API" \
+  --sdk-int "$SDK_INT" \
+  --serial "$SERIAL" \
+  --test-class "${TEST_CLASS:-com.marvis.cifixture.SmokeTest}" \
+  --test-method "${TEST_METHOD:-launchActivityAndCaptureScreenshot}" \
+  --out "ci-artifacts/manifests/screenshot-api${API}.json"
+echo "screenshot_manifest_rc=$?"
+
+echo "=== screenshot inventory (total vs unique by SHA-256) ==="
+TOTAL=$(find "$SHOTS" -name '*.png' | wc -l)
+UNIQUE=$(find "$SHOTS" -name '*.png' -exec sha256sum {} \; 2>/dev/null | awk '{print $1}' | sort -u | wc -l)
+echo "png_total=$TOTAL png_unique=$UNIQUE"
+echo "--- per-file sha256 ---"
+find "$SHOTS" -name '*.png' -exec sha256sum {} \; 2>/dev/null | sort || true
+if [ "$TOTAL" -ne "$UNIQUE" ]; then
+  echo "::warning title=DUPLICATE SCREENSHOTS::$((TOTAL - UNIQUE)) PNG(s) are byte-identical copies and are counted once."
+fi
+
 adb -s "$SERIAL" exec-out screencap -p > "$SHOTS/runner-captures/post-tests-api${API}.png" \
   || echo "post-test runner capture failed"
 

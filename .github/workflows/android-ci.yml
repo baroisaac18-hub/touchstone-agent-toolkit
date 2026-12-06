@@ -262,21 +262,30 @@ jobs:
         if: always()
         run: python3 ci/verify_evidence.py check-tests --dir ci-artifacts/androidTest --min-tests 1
 
-      - name: Verify visual evidence is real and reached the runner (D1 + visual gate)
+      - name: "Verify visual evidence: device-pulled, bound to test/SHA/run, pixel-checked"
         if: always()
         run: |
-          python3 ci/verify_evidence.py check-screenshots \
+          python3 ci/verify_evidence.py check-visual \
             --dir ci-artifacts/screenshots \
-            --min-files 1 \
-            --min-bytes 1000 \
-            --require-subdir device-pulled
+            --manifest ci-artifacts/manifests/screenshot-api${{ matrix.api-level }}.json \
+            --require-subdir device-pulled \
+            --xml-dir ci-artifacts/androidTest \
+            --expect-sha "$GITHUB_SHA" \
+            --expect-run-id "$GITHUB_RUN_ID" \
+            --expect-api ${{ matrix.api-level }} \
+            --min-files 1
 
-      - name: Upload instrumentation reports
+      - name: Upload instrumentation reports (screenshots excluded so no PNG is archived twice)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: instrumentation-reports-api${{ matrix.api-level }}
-          path: ci-artifacts
+          # The screenshots live in their own artifact. Uploading ci-artifacts here as
+          # well archived every PNG a second time, which inflated screenshot_count.
+          path: |
+            ci-artifacts
+            !ci-artifacts/screenshots
+            !ci-artifacts/screenshots/**
           if-no-files-found: error
           retention-days: 14
 
@@ -387,9 +396,77 @@ jobs:
         run: |
           echo "::warning title=NOT VERIFIED::signature status = ${{ steps.sig.outputs.status }}; artifact is named release-apk-unsigned-do-not-release and must not be treated as a trusted release."
 
+  signature-selftest:
+    name: signature-selftest-testkey
+    needs: [build, instrumentation]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # No secrets are referenced: the key pair is generated at run time and exists
+    # only for this job. Passing this job is NOT proof of production signing.
+    outputs:
+      status: ${{ steps.selftest.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: "Sign with a throw-away test key and assert the signature gate verdicts (D5)"
+        id: selftest
+        run: |
+          set +e
+          bash ci/signature_selftest.sh
+          RC=$?
+          echo "selftest_rc=$RC"
+          if [ "$RC" -eq 0 ]; then
+            STATUS="TEST KEY VERIFIED (not production)"
+          elif [ "$RC" -eq 3 ]; then
+            STATUS="BLOCKED (apksigner unavailable)"
+          else
+            STATUS="FAILED (rc=$RC)"
+          fi
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Signature selftest"
+            echo "- status: $STATUS"
+            echo "- key: throw-away test key generated in this run (no production key, no secret)"
+            echo "- checks: signed test APK accepted; unsigned APK rejected; tampered APK rejected"
+            echo ""
+            echo "> This does not verify production signing."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"
+
+      - name: Upload signature selftest reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signature-selftest-reports
+          path: |
+            signature-selftest/report.txt
+            signature-selftest/report.json
+            signature-selftest/apksigner-*.txt
+            signature-selftest/test-key-info.txt
+            signature-selftest/test-signed.apk
+            signature-selftest/test-unsigned.apk
+            signature-selftest/test-tampered.apk
+          if-no-files-found: warn
+          retention-days: 14
+
   report:
     name: merge-and-summarize
-    needs: [guard-selftest, build, instrumentation, release]
+    needs: [guard-selftest, build, instrumentation, release, signature-selftest]
     if: always()
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -397,6 +474,7 @@ jobs:
       contents: read
     env:
       SIGNATURE_STATUS: ${{ needs.release.outputs.signature_status || 'NOT CHECKED (release job not run)' }}
+      SIGNATURE_SELFTEST_STATUS: ${{ needs.signature-selftest.outputs.status || 'NOT CHECKED (selftest job not run)' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -414,10 +492,13 @@ jobs:
           find ci-artifacts -maxdepth 2 -type d | sort
           echo "--- counts ---"
           echo "xml: $(find ci-artifacts -name '*.xml' | wc -l)"
-          echo "png: $(find ci-artifacts -name '*.png' | wc -l)"
+          echo "png total: $(find ci-artifacts -name '*.png' | wc -l)"
+          echo "png unique: $(find ci-artifacts -name '*.png' -exec sha256sum {} \; | awk '{print $1}' | sort -u | wc -l)"
           if [ "$(find ci-artifacts -name '*.png' | wc -l)" -eq 0 ]; then
             echo "missing: no PNG reached the runner — visual evidence is NOT delivered"
           fi
+          echo "--- sha256 (duplicates must not be counted twice) ---"
+          find ci-artifacts -name '*.png' -exec sha256sum {} \; | sort
 
       - name: Bind evidence to this run (D2)
         run: python3 ci/verify_evidence.py check-env --out run-context.json
@@ -437,6 +518,7 @@ jobs:
             --result build=${{ needs.build.result }} \
             --result instrumentation=${{ needs.instrumentation.result }} \
             --result release=${{ needs.release.result }} \
+            --result signature-selftest=${{ needs.signature-selftest.result }} \
             --allow-skipped release
 
       - name: Publish summary to the job page
@@ -451,10 +533,13 @@ jobs:
             echo "- head_sha: $GITHUB_SHA"
             echo "- run_id: $GITHUB_RUN_ID"
             echo "- workflow_ref: $GITHUB_WORKFLOW_REF"
-            echo "- signature: $SIGNATURE_STATUS"
+            echo "- signature (release artifact): $SIGNATURE_STATUS"
+            echo "- signature (throw-away test key): $SIGNATURE_SELFTEST_STATUS"
             echo ""
             echo "> Counts come from parsed XML, not from a job badge. Zero tests, empty XML,"
             echo "> failures or missing screenshots fail this job."
+            echo "> screenshot_count is the total number of PNG files; screenshot_unique_count"
+            echo "> is the number of distinct SHA-256 values. Duplicates never add evidence."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test-summary

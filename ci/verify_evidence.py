@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
-"""Evidence verifier + collector for android-ci (hardening D1/D2/D3/D6).
+"""Evidence verifier + collector for android-ci (hardening D1/D2/D3/D5/D6).
 
 Exit codes (stable contract, referenced by the workflow and by ci/tests):
     0  PASS
-    1  FAIL      (evidence present but invalid / contradictory)
+    1  FAIL      (evidence present but invalid / contradictory / unbound)
     3  BLOCKED   (required capability or tooling is missing)
 
-No network, no third-party dependencies.
+No network access and no third-party dependencies: PNG decoding is implemented
+here so that the visual gate can inspect pixel content instead of trusting a
+file size or a PNG magic header.
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 
 PASS, FAIL, BLOCKED = 0, 1, 3
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
 def _fail(msg):
@@ -31,10 +39,28 @@ def _blocked(msg):
     sys.exit(BLOCKED)
 
 
+def sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
 def _xml_files(directory):
     if not os.path.isdir(directory):
         return []
     return sorted(p for p in glob.glob(os.path.join(directory, "**", "*.xml"), recursive=True)
+                  if os.path.isfile(p))
+
+
+def _png_files(directory):
+    if not os.path.isdir(directory):
+        return []
+    return sorted(p for p in glob.glob(os.path.join(directory, "**", "*.png"), recursive=True)
                   if os.path.isfile(p))
 
 
@@ -69,6 +95,174 @@ def parse_junit(paths):
     return total, valid, rejected
 
 
+def junit_testcases(paths):
+    """Return [(classname, name)] for every <testcase> in the given XML files."""
+    cases = []
+    for p in paths:
+        try:
+            root = ET.parse(p).getroot()
+        except Exception:  # noqa: BLE001 - invalid XML is handled by check-tests
+            continue
+        for tc in root.iter("testcase"):
+            cases.append((tc.get("classname", "") or "", tc.get("name", "") or ""))
+    return cases
+
+
+# --------------------------------------------------------------------------- #
+# Minimal PNG decoder (8-bit, non-interlaced, colour types 0/2/3/4/6).
+# The gate must inspect pixels: byte size and the PNG signature are trivially
+# forgeable and are therefore never treated as proof of visible content.
+# --------------------------------------------------------------------------- #
+def decode_png(path):
+    data = open(path, "rb").read()
+    if not data.startswith(PNG_SIG):
+        raise ValueError("missing PNG signature")
+    pos = 8
+    width = height = None
+    bit_depth = colour_type = interlace = None
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, colour_type, _comp, _filt, interlace = \
+                struct.unpack(">IIBBBBB", chunk)
+        elif kind == b"IDAT":
+            idat += chunk
+        elif kind == b"IEND":
+            break
+    if width is None or height is None:
+        raise ValueError("no IHDR chunk")
+    if bit_depth != 8:
+        raise ValueError("unsupported bit depth %r (only 8-bit PNG is checked)" % bit_depth)
+    if interlace != 0:
+        raise ValueError("interlaced PNG is not supported by this checker")
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour_type)
+    if channels is None:
+        raise ValueError("unsupported colour type %r" % colour_type)
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error as exc:
+        raise ValueError("IDAT stream is not valid zlib data: %s" % exc)
+    stride = width * channels
+    if len(raw) < height * (stride + 1):
+        raise ValueError("truncated pixel data (%d bytes for %dx%d)"
+                         % (len(raw), width, height))
+    out = bytearray(height * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(height):
+        ftype = raw[p]
+        p += 1
+        line = bytearray(raw[p:p + stride])
+        p += stride
+        if ftype == 1:
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                up = prev[i]
+                upleft = prev[i - channels] if i >= channels else 0
+                pa = abs(up - upleft)
+                pb = abs(left - upleft)
+                pc = abs(left + up - 2 * upleft)
+                pred = left if (pa <= pb and pa <= pc) else (up if pb <= pc else upleft)
+                line[i] = (line[i] + pred) & 0xFF
+        elif ftype != 0:
+            raise ValueError("unknown PNG filter type %d on row %d" % (ftype, y))
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return width, height, channels, bytes(out)
+
+
+def image_stats(path):
+    """Decode a PNG and measure whether it can plausibly be a rendered UI."""
+    width, height, channels, pix = decode_png(path)
+    pixels = width * height
+    step = max(1, pixels // 200000)  # subsample large screenshots
+    lums = []
+    colours = set()
+    idx = 0
+    while idx < pixels:
+        base = idx * channels
+        if channels == 1:
+            r = g = b = pix[base]
+        else:
+            r, g, b = pix[base], pix[base + 1], pix[base + 2]
+        lums.append((r * 299 + g * 587 + b * 114) // 1000)
+        colours.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3))
+        idx += step
+    ordered = sorted(lums)
+    median = ordered[len(ordered) // 2]
+    content = sum(1 for v in lums if abs(v - median) > 12) / float(len(lums))
+    dark = sum(1 for v in lums if v <= 3) / float(len(lums))
+    return {"width": width, "height": height, "channels": channels,
+            "sampled_pixels": len(lums), "unique_colours": len(colours),
+            "median_luminance": median, "content_ratio": round(content, 6),
+            "near_black_ratio": round(dark, 6)}
+
+
+def _visual_problem(path, args):
+    """Return a rejection reason for a single PNG, or None when it is acceptable.
+
+    The rule is deliberately not "monochrome => reject". What is rejected is an
+    image with no visible structure at all (fully flat / fully black / almost
+    black noise), because the instrumentation test that produced it renders a
+    real activity. A legitimate *dark* UI has a dark background but bright text
+    and therefore plenty of structure, so it passes.
+    """
+    try:
+        st = image_stats(path)
+    except Exception as exc:  # noqa: BLE001 - reason is reported verbatim
+        return "%s is not a decodable PNG: %s" % (os.path.basename(path), exc)
+    if st["width"] < args.min_width or st["height"] < args.min_height:
+        return ("%s is %dx%d, smaller than the minimum %dx%d for a device screenshot"
+                % (os.path.basename(path), st["width"], st["height"],
+                   args.min_width, args.min_height))
+    if st["width"] * st["height"] > 40000000:
+        return "%s is implausibly large (%dx%d)" % (os.path.basename(path), st["width"],
+                                                    st["height"])
+    if st["near_black_ratio"] > 0.999:
+        return ("%s is effectively black (%.1f%% of pixels at luminance<=3)"
+                % (os.path.basename(path), st["near_black_ratio"] * 100))
+    if st["content_ratio"] < args.min_content_ratio and st["unique_colours"] < args.min_colours:
+        return ("%s has no visible UI structure (content_ratio=%.4f < %.4f and only %d "
+                "distinct colours < %d): a rendered activity cannot look like this"
+                % (os.path.basename(path), st["content_ratio"], args.min_content_ratio,
+                   st["unique_colours"], args.min_colours))
+    return None
+
+
+def png_inventory(root):
+    """Total vs unique (by SHA-256) PNG inventory: duplicates are counted once."""
+    files = []
+    for p in _png_files(root):
+        files.append({"path": p, "rel": os.path.relpath(p, root),
+                      "bytes": os.path.getsize(p), "sha256": sha256_file(p)})
+    seen, unique, duplicates = {}, [], []
+    for item in files:
+        if item["sha256"] in seen:
+            duplicates.append({"sha256": item["sha256"], "path": item["path"],
+                               "duplicate_of": seen[item["sha256"]]})
+        else:
+            seen[item["sha256"]] = item["path"]
+            unique.append(item)
+    return files, unique, duplicates
+
+
+# --------------------------------------------------------------------------- #
+# Sub-commands
+# --------------------------------------------------------------------------- #
 def cmd_collect(args):
     copied, skipped = [], []
     for pattern in args.pattern:
@@ -127,28 +321,189 @@ def cmd_check_tests(args):
     return PASS
 
 
+def cmd_manifest(args):
+    """Write the manifest that binds every screenshot to test, API level, commit and run."""
+    sha = os.environ.get("GITHUB_SHA", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    wf_ref = os.environ.get("GITHUB_WORKFLOW_REF", "").strip()
+    if len(sha) < 40 or not run_id.isdigit() or not wf_ref:
+        _fail("cannot bind screenshots to a run: GITHUB_SHA/GITHUB_RUN_ID/GITHUB_WORKFLOW_REF "
+              "missing or invalid (sha=%r run_id=%r)" % (sha, run_id))
+    if not os.path.isdir(args.dir):
+        _fail("device screenshot directory %s does not exist" % args.dir)
+    pngs = sorted(p for p in os.listdir(args.dir) if p.lower().endswith(".png"))
+    files = []
+    for name in pngs:
+        p = os.path.join(args.dir, name)
+        if not os.path.isfile(p):
+            continue
+        files.append({"name": name, "bytes": os.path.getsize(p), "sha256": sha256_file(p)})
+    manifest = {
+        "head_sha": sha,
+        "run_id": run_id,
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "workflow_ref": wf_ref,
+        "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+        "ref": os.environ.get("GITHUB_REF", ""),
+        "api_level": int(args.api),
+        "sdk_int": args.sdk_int or "",
+        "serial": args.serial,
+        "test_class": args.test_class,
+        "test_method": args.test_method,
+        "capture_api": "UiAutomation.takeScreenshot",
+        "pulled_via": "run-as tar stream (adb exec-out)",
+        "files": files,
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+    print("manifest %s: api=%s sha=%s run_id=%s files=%d"
+          % (args.out, args.api, sha[:12], run_id, len(files)))
+    for f in files:
+        print("  %s %d bytes sha256=%s" % (f["name"], f["bytes"], f["sha256"][:16]))
+    if not files:
+        _fail("no PNG in %s -- nothing to bind, visual evidence is missing" % args.dir)
+    return PASS
+
+
+def cmd_check_visual(args):
+    """Strong visual gate: device-pulled only, bound to test/API/SHA/run, pixel-checked."""
+    base = args.dir
+    if not os.path.isdir(base):
+        _fail("screenshot directory %s does not exist" % base)
+    expected_dir = os.path.join(base, args.require_subdir)
+    if not os.path.isdir(expected_dir):
+        _fail("no %s directory under %s: in-test capture or a runner-side screencap is not "
+              "delivery of the device screenshot" % (args.require_subdir, base))
+
+    runner_dir = os.path.join(base, "runner-captures")
+    runner_shas = {sha256_file(p) for p in _png_files(runner_dir)} if os.path.isdir(runner_dir) else set()
+
+    manifest_path = args.manifest or os.path.join(expected_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        _fail("no screenshot manifest at %s: PNGs that are not bound to a test, API level, "
+              "commit and run are not acceptable visual evidence" % manifest_path)
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            man = json.load(fh)
+    except Exception as exc:  # noqa: BLE001
+        _fail("screenshot manifest %s is not valid JSON: %s" % (manifest_path, exc))
+
+    if man.get("head_sha") != args.expect_sha:
+        _fail("screenshot manifest head_sha=%r does not match this commit %r"
+              % (man.get("head_sha"), args.expect_sha))
+    if str(man.get("run_id")) != str(args.expect_run_id):
+        _fail("screenshot manifest run_id=%r does not match this run %r"
+              % (man.get("run_id"), args.expect_run_id))
+    if str(man.get("api_level")) != str(args.expect_api):
+        _fail("screenshot manifest api_level=%r does not match matrix API %r"
+              % (man.get("api_level"), args.expect_api))
+    test_class = (man.get("test_class") or "").strip()
+    test_method = (man.get("test_method") or "").strip()
+    if not test_class or not test_method:
+        _fail("screenshot manifest does not name the instrumentation test "
+              "(test_class=%r test_method=%r)" % (test_class, test_method))
+    if args.xml_dir:
+        cases = junit_testcases(_xml_files(args.xml_dir))
+        matched = [c for c in cases
+                   if (c[0] == test_class or c[0].endswith("." + test_class) or
+                       test_class.endswith("." + c[0])) and c[1] == test_method]
+        if not matched:
+            _fail("screenshot claims to come from %s#%s but no such <testcase> exists in %s "
+                  "(cases seen: %s)" % (test_class, test_method, args.xml_dir,
+                                        sorted({"%s#%s" % c for c in cases})[:8]))
+        print("bound to executed test %s#%s" % (test_class, test_method))
+
+    listed = man.get("files") or []
+    if not listed:
+        _fail("screenshot manifest lists no files -- there is no device screenshot to verify")
+    accepted, problems = [], []
+    for item in listed:
+        name = item.get("name") or ""
+        path = os.path.join(expected_dir, name)
+        if not os.path.isfile(path):
+            problems.append("%s is listed in the manifest but was not delivered" % name)
+            continue
+        if not re.match(r"^main-api\d+\.png$", name):
+            problems.append("%s is not the file the instrumentation test writes "
+                            "(expected main-api<SDK_INT>.png)" % name)
+            continue
+        api_in_name = int(re.search(r"api(\d+)", name).group(1))
+        if str(api_in_name) != str(args.expect_api):
+            problems.append("%s carries API level %s but this job ran API %s"
+                            % (name, api_in_name, args.expect_api))
+            continue
+        if item.get("sha256") != sha256_file(path):
+            problems.append("%s does not match the SHA-256 recorded in the manifest "
+                            "(file was altered after capture)" % name)
+            continue
+        if item.get("sha256") in runner_shas:
+            problems.append("%s is byte-identical to a runner-side screencap in "
+                            "runner-captures: a host capture is standing in for the device "
+                            "screenshot" % name)
+            continue
+        reason = _visual_problem(path, args)
+        if reason:
+            problems.append(reason)
+            continue
+        st = image_stats(path)
+        print("  device screenshot %s %dx%d colours=%d content_ratio=%.4f near_black=%.4f"
+              % (name, st["width"], st["height"], st["unique_colours"],
+                 st["content_ratio"], st["near_black_ratio"]))
+        accepted.append({"name": name, "sha256": item["sha256"], "stats": st})
+
+    for name in sorted(set(os.listdir(expected_dir)) - {i.get("name") for i in listed}):
+        if name.lower().endswith(".png"):
+            print("  ignored (not in manifest, not counted): %s" % name)
+    if os.path.isdir(runner_dir):
+        print("  runner-captures present (%d png) but never counted as device evidence"
+              % len(_png_files(runner_dir)))
+
+    if problems:
+        for p in problems:
+            print("  rejected: %s" % p)
+        _fail("%d problem(s) with the device screenshot evidence" % len(problems))
+
+    unique = len({a["sha256"] for a in accepted})
+    total = len(accepted)
+    print("device screenshots: total=%d unique=%d" % (total, unique))
+    if unique < args.min_files:
+        _fail("%d unique device screenshot(s) < required %d (duplicate copies of one image "
+              "must not inflate the count)" % (unique, args.min_files))
+    print("visual evidence OK (%d unique device screenshot(s))" % unique)
+    return PASS
+
+
 def cmd_check_screenshots(args):
+    """Legacy gate, now also pixel-checked. Kept for existing call sites/tests."""
     if not os.path.isdir(args.dir):
         _fail("screenshot directory %s does not exist" % args.dir)
-    pngs = sorted(p for p in glob.glob(os.path.join(args.dir, "**", "*.png"), recursive=True)
-                  if os.path.isfile(p))
-    if not pngs:
+    files, unique, duplicates = png_inventory(args.dir)
+    if not files:
         _fail("no .png under %s -- visual evidence missing" % args.dir)
-    bad = [p for p in pngs if os.path.getsize(p) <= args.min_bytes]
-    for p in pngs:
-        print("  png %8d bytes  %s" % (os.path.getsize(p), p))
+    for item in files:
+        print("  png %8d bytes %s sha256=%s" % (item["bytes"], item["path"],
+                                                item["sha256"][:16]))
+    if duplicates:
+        print("  %d duplicate PNG(s) counted once (same SHA-256)" % len(duplicates))
+    bad = [i["path"] for i in files if i["bytes"] <= args.min_bytes]
     if bad:
         _fail("%d screenshot(s) <= %d bytes: %s" % (len(bad), args.min_bytes, bad[:5]))
-    if len(pngs) < args.min_files:
-        _fail("%d screenshot(s), required >= %d" % (len(pngs), args.min_files))
+    if len(unique) < args.min_files:
+        _fail("%d unique screenshot(s), required >= %d (duplicates are not extra evidence)"
+              % (len(unique), args.min_files))
     if args.require_subdir:
         target = os.path.join(args.dir, args.require_subdir)
-        sub = [p for p in pngs if p.startswith(target)]
+        sub = [i for i in files if i["path"].startswith(target)]
         if not sub:
             _fail("screenshots pulled from the device into %s are missing "
                   "(in-test capture is not the same as artifact delivery)" % args.require_subdir)
         print("device-pulled screenshots: %d" % len(sub))
-    print("screenshots OK (%d file(s))" % len(pngs))
+    for item in files:
+        reason = _visual_problem(item["path"], args)
+        if reason:
+            _fail(reason)
+    print("screenshots OK (%d file(s), %d unique)" % (len(files), len(unique)))
     return PASS
 
 
@@ -209,6 +564,40 @@ def cmd_check_upstream(args):
     return PASS
 
 
+def cmd_check_apk(args):
+    """Classify an APK signature with apksigner and assert the expected verdict.
+
+    Used by the test-key signature selftest: a signed test APK must be accepted,
+    while an unsigned or tampered APK must be rejected by the same code path.
+    """
+    apk = args.apk
+    if not os.path.isfile(apk):
+        _fail("APK not found: %s" % apk)
+    signer = args.apksigner or shutil.which("apksigner")
+    if not signer or (not os.path.exists(signer) and shutil.which(signer) is None):
+        _blocked("apksigner not found (%r) -- cannot verify APK signatures" % signer)
+    proc = subprocess.run([signer, "verify", "--print-certs", apk],
+                          capture_output=True, text=True)
+    raw = (proc.stdout or "") + (proc.stderr or "")
+    observed = "SIGNED" if proc.returncode == 0 else "UNSIGNED/INVALID"
+    print("%s: apksigner rc=%d -> %s" % (os.path.basename(apk), proc.returncode, observed))
+    for line in raw.strip().splitlines()[:12]:
+        print("  " + line)
+    if args.report_dir:
+        os.makedirs(args.report_dir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(apk))[0]
+        with open(os.path.join(args.report_dir, "apksigner-%s.txt" % stem), "w",
+                  encoding="utf-8") as fh:
+            fh.write("apk=%s\nsha256=%s\napksigner=%s\nrc=%d\nverdict=%s\n\n%s\n"
+                     % (apk, sha256_file(apk), signer, proc.returncode, observed, raw))
+    want = "SIGNED" if args.expect == "signed" else "UNSIGNED"
+    if not observed.startswith(want):
+        _fail("expected %s APK but apksigner reports %s for %s"
+              % (want, observed, os.path.basename(apk)))
+    print("signature expectation met (%s)" % args.expect)
+    return PASS
+
+
 def cmd_summary(args):
     unit_files = _xml_files(os.path.join(args.artifacts, "unit"))
     android_files = _xml_files(os.path.join(args.artifacts, "androidTest"))
@@ -216,8 +605,7 @@ def cmd_summary(args):
     if not all_files:
         _fail("no XML under %s -- nothing to summarise" % args.artifacts)
     total, valid, rejected = parse_junit(all_files)
-    pngs = sorted(p for p in glob.glob(os.path.join(args.artifacts, "**", "*.png"), recursive=True)
-                  if os.path.isfile(p))
+    files, unique, duplicates = png_inventory(os.path.join(args.artifacts))
     unit_total, _, _ = parse_junit(unit_files) if unit_files else ({"tests": 0, "failures": 0,
                                                                     "errors": 0, "skipped": 0}, [], [])
     android_total, _, _ = parse_junit(android_files) if android_files else ({"tests": 0,
@@ -241,9 +629,13 @@ def cmd_summary(args):
                                 "failures": v["failures"], "errors": v["errors"],
                                 "skipped": v["skipped"]} for v in valid],
         "xml_files_rejected": rejected,
-        "screenshots": [{"path": p, "bytes": os.path.getsize(p)} for p in pngs],
-        "screenshot_count": len(pngs),
+        "screenshots": [{"path": i["path"], "rel": i["rel"], "bytes": i["bytes"],
+                         "sha256": i["sha256"]} for i in files],
+        "screenshot_count": len(files),
+        "screenshot_unique_count": len(unique),
+        "screenshot_duplicates": duplicates,
         "signature_status": os.environ.get("SIGNATURE_STATUS", "NOT CHECKED"),
+        "signature_selftest_status": os.environ.get("SIGNATURE_SELFTEST_STATUS", "NOT CHECKED"),
     }
     for key in ("head_sha", "run_id", "workflow_ref"):
         if not summary[key]:
@@ -252,7 +644,11 @@ def cmd_summary(args):
         json.dump(summary, fh, indent=2)
     print(json.dumps({k: summary[k] for k in ("head_sha", "run_id", "tests", "failures",
                                               "errors", "skipped", "screenshot_count",
-                                              "signature_status")}, indent=2))
+                                              "screenshot_unique_count",
+                                              "signature_status",
+                                              "signature_selftest_status")}, indent=2))
+    print("screenshots: total=%d unique=%d duplicates=%d"
+          % (len(files), len(unique), len(duplicates)))
     if not valid:
         _fail("no valid XML to summarise")
     if total["tests"] == 0:
@@ -260,8 +656,11 @@ def cmd_summary(args):
     if total["failures"] + total["errors"] > 0:
         _fail("%d failure(s)/error(s) -- refusing to report success"
               % (total["failures"] + total["errors"]))
-    if args.require_screenshots and not pngs:
+    if args.require_screenshots and not files:
         _fail("no screenshots in artifacts -- visual evidence not delivered")
+    if args.require_screenshots and len(unique) < args.min_screenshots:
+        _fail("%d unique screenshot(s) < required %d (duplicates are not extra evidence)"
+              % (len(unique), args.min_screenshots))
     return PASS
 
 
@@ -281,12 +680,42 @@ def main(argv=None):
     t.add_argument("--min-tests", type=int, default=1)
     t.set_defaults(func=cmd_check_tests)
 
-    s = sub.add_parser("check-screenshots", help="require real, non-empty PNG evidence")
+    s = sub.add_parser("check-screenshots", help="require real, non-empty, non-flat PNG evidence")
     s.add_argument("--dir", required=True)
     s.add_argument("--min-files", type=int, default=1)
     s.add_argument("--min-bytes", type=int, default=1000)
     s.add_argument("--require-subdir", default="")
+    s.add_argument("--min-width", type=int, default=320)
+    s.add_argument("--min-height", type=int, default=480)
+    s.add_argument("--min-content-ratio", type=float, default=0.004)
+    s.add_argument("--min-colours", type=int, default=64)
     s.set_defaults(func=cmd_check_screenshots)
+
+    v = sub.add_parser("check-visual",
+                       help="device-pulled, test/run-bound, pixel-checked visual gate")
+    v.add_argument("--dir", required=True)
+    v.add_argument("--manifest", default="")
+    v.add_argument("--require-subdir", default="device-pulled")
+    v.add_argument("--expect-sha", required=True)
+    v.add_argument("--expect-run-id", required=True)
+    v.add_argument("--expect-api", required=True)
+    v.add_argument("--xml-dir", default="")
+    v.add_argument("--min-files", type=int, default=1)
+    v.add_argument("--min-width", type=int, default=320)
+    v.add_argument("--min-height", type=int, default=480)
+    v.add_argument("--min-content-ratio", type=float, default=0.004)
+    v.add_argument("--min-colours", type=int, default=64)
+    v.set_defaults(func=cmd_check_visual)
+
+    n = sub.add_parser("manifest", help="write the screenshot → test/API/SHA/run manifest")
+    n.add_argument("--dir", required=True)
+    n.add_argument("--api", required=True)
+    n.add_argument("--sdk-int", default="")
+    n.add_argument("--serial", default="emulator-5554")
+    n.add_argument("--test-class", required=True)
+    n.add_argument("--test-method", required=True)
+    n.add_argument("--out", required=True)
+    n.set_defaults(func=cmd_manifest)
 
     b = sub.add_parser("check-boot", help="prove sys.boot_completed via adb")
     b.add_argument("--serial", default="emulator-5554")
@@ -304,10 +733,18 @@ def main(argv=None):
     u.add_argument("--allow-skipped", default="")
     u.set_defaults(func=cmd_check_upstream)
 
+    k = sub.add_parser("check-apk", help="assert APK signature verdict (signed/unsigned)")
+    k.add_argument("--apk", required=True)
+    k.add_argument("--expect", choices=["signed", "unsigned"], required=True)
+    k.add_argument("--apksigner", default="")
+    k.add_argument("--report-dir", default="")
+    k.set_defaults(func=cmd_check_apk)
+
     m = sub.add_parser("summary", help="write test-summary.json bound to the run")
     m.add_argument("--artifacts", required=True)
     m.add_argument("--out", required=True)
     m.add_argument("--require-screenshots", action="store_true")
+    m.add_argument("--min-screenshots", type=int, default=1)
     m.set_defaults(func=cmd_summary)
 
     args = ap.parse_args(argv)
