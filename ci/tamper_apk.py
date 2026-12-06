@@ -241,16 +241,31 @@ def tamper(src, dst, manifest_path=None, entry_name=None, offset=None):
         "signing_block_offset_after": block_now["start"],
         "signing_block_size": block["size"],
         "central_directory_offset": eocd["cd_offset"],
-        "central_directory_unchanged": True,
+        "central_directory_size": eocd["cd_size"],
+        "central_directory_sha256": hashlib.sha256(
+            original[eocd["cd_offset"]:eocd["cd_offset"] + eocd["cd_size"]]).hexdigest(),
+        "central_directory_sha256_after": hashlib.sha256(
+            bytes(data[eocd["cd_offset"]:eocd["cd_offset"] + eocd["cd_size"]])).hexdigest(),
+        # A fixed claim is not evidence: the flag is derived from the two digests above,
+        # and ci/verify_evidence.py re-derives both digests from the APK on disk.
+        "central_directory_unchanged": (
+            original[eocd["cd_offset"]:eocd["cd_offset"] + eocd["cd_size"]] ==
+            bytes(data[eocd["cd_offset"]:eocd["cd_offset"] + eocd["cd_size"]])),
+        "signing_block_sha256_before": hashlib.sha256(
+            original[block["start"]:block["end"]]).hexdigest(),
+        "signing_block_sha256_after": hashlib.sha256(
+            bytes(data[block_now["start"]:block_now["end"]])).hexdigest(),
         "source_apk": os.path.basename(src),
         "source_sha256": hashlib.sha256(open(src, "rb").read()).hexdigest(),
         "source_size": os.path.getsize(src),
         "tampered_sha256": hashlib.sha256(data).hexdigest(),
         "tampered_size": len(data),
-        "note": ("One byte of signed entry data was changed in place; the APK Signing "
-                 "Block and the central directory were left byte-identical, so the file "
-                 "is still a signed APK and apksigner must reject it on the signature "
-                 "digest, not because the signature is missing."),
+        "note": ("One byte of signed entry data was changed in place. The APK Signing "
+                 "Block and the central directory are identical before and after by "
+                 "SHA-256 (see central_directory_sha256 / central_directory_sha256_after "
+                 "and signing_block_sha256_before / _after), so the file is still a signed "
+                 "APK and apksigner must reject it on the signature digest, not because the "
+                 "signature is missing."),
     }
     print("tampered APK written: %s (%d bytes, entry=%s, 1 byte changed at file offset %d)"
           % (dst, len(data), entry["name"], base + pos))

@@ -160,7 +160,13 @@ jobs:
 
       - name: "Verify unit test evidence (D1: zero tests / failures fail the job)"
         if: always()
-        run: python3 ci/verify_evidence.py check-tests --dir ci-artifacts/unit --min-tests 1
+        run: |
+          python3 ci/verify_evidence.py check-tests \
+            --dir ci-artifacts/unit \
+            --min-tests 1 \
+            --require-manifest \
+            --expect-sha "$GITHUB_SHA" \
+            --expect-run-id "$GITHUB_RUN_ID"
 
       - name: Upload unit test reports
         if: always()
@@ -246,30 +252,38 @@ jobs:
       - name: Collect instrumentation XML (D6)
         if: always()
         run: |
-          mkdir -p ci-artifacts/androidTest ci-artifacts/reports
+          # Per-API roots: the API 26 and API 34 runs are uploaded as separate artifacts and
+          # later merged into one directory tree, so no path may be shared between them.
+          mkdir -p ci-artifacts/api${{ matrix.api-level }}/androidTest ci-artifacts/api${{ matrix.api-level }}/reports
           python3 ci/verify_evidence.py collect \
-            --dest ci-artifacts/androidTest \
+            --dest ci-artifacts/api${{ matrix.api-level }}/androidTest \
             --label instrumentation \
             --pattern "app/build/outputs/androidTest-results/**/*.xml" \
             --pattern "app/build/outputs/androidTest-results/connected/**/*.xml"
           if [ -d app/build/reports/androidTests ]; then
-            cp -r app/build/reports/androidTests ci-artifacts/reports/androidTests-api${{ matrix.api-level }}
+            cp -r app/build/reports/androidTests ci-artifacts/api${{ matrix.api-level }}/reports/androidTests-api${{ matrix.api-level }}
           else
             echo "missing: app/build/reports/androidTests (html report not generated)"
           fi
 
-      - name: Verify instrumentation tests (D1)
+      - name: Verify instrumentation tests are bound to this commit and this run (D1 + D2)
         if: always()
-        run: python3 ci/verify_evidence.py check-tests --dir ci-artifacts/androidTest --min-tests 1
+        run: |
+          python3 ci/verify_evidence.py check-tests \
+            --dir ci-artifacts/api${{ matrix.api-level }}/androidTest \
+            --min-tests 1 \
+            --require-manifest \
+            --expect-sha "$GITHUB_SHA" \
+            --expect-run-id "$GITHUB_RUN_ID"
 
       - name: "Verify visual evidence: device-pulled, bound to test/SHA/run, pixel-checked"
         if: always()
         run: |
           python3 ci/verify_evidence.py check-visual \
-            --dir ci-artifacts/screenshots \
-            --manifest ci-artifacts/manifests/screenshot-api${{ matrix.api-level }}.json \
+            --dir ci-artifacts/api${{ matrix.api-level }}/screenshots \
+            --manifest ci-artifacts/api${{ matrix.api-level }}/manifests/screenshot-api${{ matrix.api-level }}.json \
             --require-subdir device-pulled \
-            --xml-dir ci-artifacts/androidTest \
+            --xml-dir ci-artifacts/api${{ matrix.api-level }}/androidTest \
             --expect-sha "$GITHUB_SHA" \
             --expect-run-id "$GITHUB_RUN_ID" \
             --expect-api ${{ matrix.api-level }} \
@@ -283,9 +297,9 @@ jobs:
           # The screenshots live in their own artifact. Uploading ci-artifacts here as
           # well archived every PNG a second time, which inflated screenshot_count.
           path: |
-            ci-artifacts
-            !ci-artifacts/screenshots
-            !ci-artifacts/screenshots/**
+            ci-artifacts/api${{ matrix.api-level }}
+            !ci-artifacts/api${{ matrix.api-level }}/screenshots
+            !ci-artifacts/api${{ matrix.api-level }}/screenshots/**
           if-no-files-found: error
           retention-days: 14
 
@@ -294,7 +308,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: instrumentation-screenshots-api${{ matrix.api-level }}
-          path: ci-artifacts/screenshots
+          path: ci-artifacts/api${{ matrix.api-level }}/screenshots
           if-no-files-found: error
           retention-days: 14
 
@@ -308,6 +322,9 @@ jobs:
       contents: read
     outputs:
       signature_status: ${{ steps.sig.outputs.status }}
+      apk_sha256: ${{ steps.sig.outputs.apk_sha256 }}
+      cert_sha256: ${{ steps.sig.outputs.cert_sha256 }}
+      build_tools: ${{ steps.sig.outputs.build_tools }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -334,15 +351,35 @@ jobs:
           if [ -z "$APK" ]; then
             echo "status=NO APK"; echo "status=NO APK" >> "$GITHUB_OUTPUT"; echo "no release apk produced"; exit 1
           fi
-          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          # The Build Tools version is pinned rather than "newest available": the classifier
+          # must be the same binary on every run, otherwise the verdict is not reproducible.
+          BT="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
           SIGNER="$BT/apksigner"
-          [ -x "$SIGNER" ] || SIGNER=$(command -v apksigner)
-          if [ -z "$SIGNER" ] || [ ! -x "$SIGNER" ]; then
-            STATUS="NOT VERIFIED (apksigner unavailable)"
+          APK_SHA256=$(sha256sum "$APK" | cut -d' ' -f1)
+          CERT_SHA256=""
+          if [ ! -x "$SIGNER" ]; then
+            STATUS="BLOCKED (apksigner unavailable)"
+            echo "BLOCKED: apksigner not found at $SIGNER" > apksigner-report.txt
           else
             "$SIGNER" verify --print-certs "$APK" > apksigner-report.txt 2>&1
-            if [ $? -eq 0 ]; then STATUS="VERIFIED"; else STATUS="UNSIGNED / NOT VERIFIED"; fi
+            RC=$?
+            CERT_SHA256=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' apksigner-report.txt \
+              | head -n 1 | tr -d '\r' | tr 'A-F' 'a-f')
+            if [ "$RC" -eq 0 ]; then
+              if [ -z "$CERT_SHA256" ]; then
+                STATUS="VERIFIED (certificate not pinned)"
+              else
+                STATUS="VERIFIED"
+              fi
+            elif grep -qiE "does not verify|digest mismatch|CHUNKED_SHA" apksigner-report.txt; then
+              STATUS="INVALID"
+            elif grep -qiE "missing META-INF|not signed|unsigned" apksigner-report.txt; then
+              STATUS="UNSIGNED"
+            else
+              STATUS="NOT VERIFIED"
+            fi
           fi
+          echo "build_tools=$BUILD_TOOLS_VERSION"
           echo "apk=$APK"
           echo "signature_status=$STATUS"
           {
@@ -352,12 +389,17 @@ jobs:
             echo "- workflow_ref: ${GITHUB_WORKFLOW_REF}"
             echo "- apk: $APK"
             echo "- size: $(stat -c %s "$APK") bytes"
-            echo "- sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
+            echo "- sha256: $APK_SHA256"
             echo "- signature: $STATUS"
+            echo "- build-tools: $BUILD_TOOLS_VERSION (pinned)"
+            echo "- signer_cert_sha256: ${CERT_SHA256:-<none>}"
             echo ""
             echo "> An unsigned or unverified APK is NOT a trusted release artifact."
           } | tee signature-status.txt
           echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "build_tools=$BUILD_TOOLS_VERSION" >> "$GITHUB_OUTPUT"
           sha256sum "$APK" > checksums.txt
 
       - name: Upload signed release APK (only when signature is cryptographically verified)
@@ -425,6 +467,8 @@ jobs:
 
       - name: "Sign with a throw-away test key and assert the signature gate verdicts (D5)"
         id: selftest
+        env:
+          BUILD_TOOLS_VERSION: ${{ env.BUILD_TOOLS_VERSION }}
         run: |
           set +e
           bash ci/signature_selftest.sh
@@ -505,12 +549,31 @@ jobs:
       - name: Bind evidence to this run (D2)
         run: python3 ci/verify_evidence.py check-env --out run-context.json
 
+      - name: Prove the per-API artifact trees did not collide (D6)
+        run: |
+          python3 ci/verify_evidence.py check-layout \
+            --dir ci-artifacts \
+            --expect-api 26 \
+            --expect-api 34
+
       - name: Build test-summary.json from parsed XML (D1 + D2)
         run: |
           python3 ci/verify_evidence.py summary \
             --artifacts ci-artifacts \
             --out test-summary.json \
-            --require-screenshots
+            --require-screenshots \
+            --fail-on-duplicates
+
+      - name: Decide whether this run may be green (D5 + D9 + D10)
+        run: |
+          python3 ci/verify_evidence.py check-gate \
+            --signature-status "$SIGNATURE_STATUS" \
+            --selftest-status "$SIGNATURE_SELFTEST_STATUS" \
+            --ref "$GITHUB_REF" \
+            --apk-sha256 "${{ needs.release.outputs.apk_sha256 }}" \
+            --cert-sha256 "${{ needs.release.outputs.cert_sha256 }}" \
+            --expect-cert-sha256 "${{ vars.RELEASE_SIGNER_CERT_SHA256 }}" \
+            --artifacts ci-artifacts
 
       - name: Refuse a green summary when an upstream job did not succeed (D2)
         if: always()

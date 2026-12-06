@@ -353,6 +353,12 @@ def png_inventory(root):
 # Sub-commands
 # --------------------------------------------------------------------------- #
 def cmd_collect(args):
+    # Collected XML is only evidence if it says which commit and which run produced it.
+    # Refusing here is the difference between "a file exists" and "this run passed".
+    missing = [key for key in ("GITHUB_SHA", "GITHUB_RUN_ID") if not os.environ.get(key)]
+    if missing:
+        _fail("cannot bind collected evidence: %s unset (run this inside CI)"
+              % "/".join(missing))
     copied, skipped = [], []
     for pattern in args.pattern:
         for src in sorted(glob.glob(pattern, recursive=True)):
@@ -372,11 +378,18 @@ def cmd_collect(args):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             try:
                 shutil.copy2(src, dest)
-                copied.append({"source": src, "dest": dest, "size": size})
+                copied.append({"source": src, "dest": dest, "size": size,
+                               "sha256": sha256_file(dest)})
             except OSError as exc:
                 skipped.append({"source": src, "reason": "copy failed: %s" % exc})
     os.makedirs(args.dest, exist_ok=True)
+    # The manifest is what makes the XML traceable: which commit produced it, in which
+    # run, and the exact bytes that were collected (so later edits are detectable).
     manifest = {"label": args.label, "copied_count": len(copied), "skipped_count": len(skipped),
+                "head_sha": os.environ.get("GITHUB_SHA", ""),
+                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                "workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF", ""),
                 "copied": copied, "skipped": skipped}
     with open(os.path.join(args.dest, "collect-manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
@@ -387,6 +400,135 @@ def cmd_collect(args):
         _fail("collected %d file(s) < required %d for %s"
               % (len(copied), args.min_files, args.label))
     return PASS
+
+
+def _norm_hex(value):
+    """Normalise a hex digest / fingerprint so 'AA:BB' and 'aabb' compare equal."""
+    return re.sub(r"[^0-9a-fA-F]", "", value or "").lower()
+
+
+def _iter_files(directory, suffix=""):
+    if not os.path.isdir(directory):
+        return []
+    out = []
+    for root_dir, _dirs, names in os.walk(directory):
+        for name in names:
+            if suffix and not name.lower().endswith(suffix):
+                continue
+            path = os.path.join(root_dir, name)
+            if os.path.isfile(path):
+                out.append(path)
+    return sorted(out)
+
+
+def _xml_integrity(files):
+    """Structural integrity of the JUnit set: malformed, miscounted or duplicated."""
+    problems = []
+    seen = {}
+    for path in files:
+        digest = sha256_file(path)
+        if digest in seen:
+            problems.append("%s is byte-identical to %s -- the same report counted twice"
+                            % (path, seen[digest]))
+        else:
+            seen[digest] = path
+        try:
+            root = ET.parse(path).getroot()
+        except Exception as exc:  # noqa: BLE001 - malformed evidence is a finding
+            problems.append("%s is not well-formed XML: %s" % (path, exc))
+            continue
+        if root.tag != "testsuite":
+            problems.append("%s root element is <%s>, not <testsuite>" % (path, root.tag))
+            continue
+        raw_tests = root.get("tests")
+        try:
+            declared = int(raw_tests)
+        except (TypeError, ValueError):
+            problems.append("%s declares tests=%r, which is not an integer"
+                            % (path, raw_tests))
+            continue
+        cases = root.findall("testcase")
+        if declared != len(cases):
+            problems.append("%s declares tests=%d but contains %d <testcase> element(s)"
+                            % (path, declared, len(cases)))
+        if declared <= 0:
+            problems.append("%s declares tests=%d -- an empty suite is not evidence"
+                            % (path, declared))
+    if len(files) > 1 and len(seen) == 1:
+        problems.append("all %d XML file(s) are byte-identical -- one report was copied "
+                        "to inflate the count" % len(files))
+    return problems
+
+
+def _manifests_under(directory):
+    found = []
+    for path in _iter_files(directory, "collect-manifest.json"):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except Exception as exc:  # noqa: BLE001 - unreadable manifest is a finding
+            found.append((path, {"__error__": str(exc)}))
+            continue
+        found.append((path, doc if isinstance(doc, dict) else {"__error__": "not an object"}))
+    return found
+
+
+def _binding_problems(directory, files, expect_sha, expect_run_id):
+    """JUnit XML must be traceable to this commit and this run, not just present."""
+    problems = []
+    manifests = _manifests_under(directory)
+    if not manifests:
+        problems.append("no collect-manifest.json under %s -- the XML set is not bound to a "
+                        "commit or a run" % directory)
+        return problems
+    listed = {}
+    for path, doc in manifests:
+        if "__error__" in doc:
+            problems.append("%s is not a usable manifest: %s" % (path, doc["__error__"]))
+            continue
+        if expect_sha and doc.get("head_sha") != expect_sha:
+            problems.append("%s records head_sha=%r, expected %r"
+                            % (path, doc.get("head_sha"), expect_sha))
+        if expect_run_id and str(doc.get("run_id")) != str(expect_run_id):
+            problems.append("%s records run_id=%r, expected %r"
+                            % (path, doc.get("run_id"), expect_run_id))
+        for item in doc.get("copied") or []:
+            dest = (item or {}).get("dest") or ""
+            if dest:
+                listed[os.path.abspath(dest)] = item.get("sha256") or ""
+    for path in files:
+        key = os.path.abspath(path)
+        if key not in listed:
+            problems.append("%s is not listed in any collect-manifest.json -- unbound "
+                            "evidence" % path)
+            continue
+        recorded = listed[key]
+        if recorded and recorded != sha256_file(path):
+            problems.append("%s no longer matches the sha256 recorded at collection time"
+                            % path)
+    return problems
+
+
+def classify_status(status):
+    """Single source of truth for the signature status vocabulary used by CI."""
+    text = (status or "").strip().lower()
+    if not text or text.startswith("not checked"):
+        return "NOT_CHECKED"
+    if text.startswith("blocked"):
+        return "BLOCKED"
+    if "cert" in text and "mismatch" in text:
+        return "CERT_MISMATCH"
+    if text.startswith("unsigned"):
+        return "UNSIGNED"
+    if text.startswith("invalid"):
+        return "INVALID"
+    if text.startswith("verified") and "not pinned" in text:
+        return "VERIFIED_UNPINNED"
+    if text.startswith("verified"):
+        return "VERIFIED"
+    if text.startswith("failed"):
+        return "FAILED"
+    return "UNKNOWN"
 
 
 def cmd_check_tests(args):
@@ -401,12 +543,24 @@ def cmd_check_tests(args):
         print("  rejected: %s -> %s" % (item["path"], item["reason"]))
     if not valid:
         _fail("no valid JUnit XML in %s (all %d file(s) rejected)" % (args.dir, len(rejected)))
+    problems = _xml_integrity(files)
+    if args.require_manifest or args.expect_sha or args.expect_run_id:
+        problems.extend(_binding_problems(args.dir, files, args.expect_sha,
+                                          args.expect_run_id))
+    for problem in problems:
+        print("  integrity: %s" % problem)
+    if problems:
+        _fail("%d integrity/binding problem(s) in %s -- malformed, duplicated or unbound "
+              "evidence is not acceptable" % (len(problems), args.dir))
     if total["tests"] < args.min_tests:
         _fail("%d test(s) executed, required >= %d -- a green run must prove tests ran"
               % (total["tests"], args.min_tests))
     if total["failures"] + total["errors"] > 0:
         _fail("%d failure(s) + %d error(s) in JUnit XML"
               % (total["failures"], total["errors"]))
+    print("bound to head_sha=%s run_id=%s (%d manifest file(s))"
+          % (args.expect_sha or "(not asserted)", args.expect_run_id or "(not asserted)",
+             len(_manifests_under(args.dir))))
     return PASS
 
 
@@ -685,6 +839,14 @@ APK_INVALID_PATTERNS = (
 )
 
 
+def _apksigner_version(signer):
+    try:
+        proc = subprocess.run([signer, "--version"], capture_output=True, text=True)
+        return ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[0][:64]
+    except Exception:  # noqa: BLE001 - a missing version is reported, not fatal
+        return "UNKNOWN"
+
+
 def classify_apk(rc, raw):
     """Map (exit code, apksigner output) to an explicit verdict + reason.
 
@@ -736,8 +898,37 @@ def cmd_check_apk(args):
         stem = os.path.splitext(os.path.basename(apk))[0]
         with open(os.path.join(args.report_dir, "apksigner-%s.txt" % stem), "w",
                   encoding="utf-8") as fh:
-            fh.write("apk=%s\nsha256=%s\napksigner=%s\nrc=%d\nverdict=%s\nreason=%s\n\n%s\n"
-                     % (apk, sha256_file(apk), signer, proc.returncode, verdict, reason, raw))
+            fh.write("apk=%s\nsha256=%s\napksigner=%s\napksigner_version=%s\nrc=%d\n"
+                     "verdict=%s\ncert_sha256=%s\nreason=%s\n\n%s\n"
+                     % (apk, sha256_file(apk), signer, _apksigner_version(signer),
+                        proc.returncode, verdict,
+                        _norm_hex((re.search(r"Signer #1 certificate SHA-256 digest:\\s*"
+                                             r"([0-9a-fA-F:]+)", raw) or [None, ""])[1]),
+                        reason, raw))
+    if args.apk_sha256:
+        actual_sha = sha256_file(apk)
+        print("apk sha256=%s" % actual_sha)
+        if _norm_hex(args.apk_sha256) != actual_sha:
+            _fail("APK sha256 %s does not match the recorded %s -- the file that was "
+                  "verified is not the file that was recorded"
+                  % (actual_sha, _norm_hex(args.apk_sha256)))
+        print("apk identity bound to sha256=%s" % actual_sha[:16])
+    cert_digest = None
+    cert_match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F:]+)", raw)
+    if cert_match:
+        cert_digest = _norm_hex(cert_match.group(1))
+        print("signer certificate SHA-256=%s" % cert_digest)
+    if args.cert_sha256:
+        want_cert = _norm_hex(args.cert_sha256)
+        if len(want_cert) != 64:
+            _fail("--cert-sha256 %r is not a 32-byte SHA-256 fingerprint" % args.cert_sha256)
+        if cert_digest is None:
+            _fail("apksigner output carries no 'Signer #1 certificate SHA-256 digest' -- the "
+                  "signer identity cannot be matched, so the signature is NOT VERIFIED")
+        if cert_digest != want_cert:
+            _fail("signer certificate SHA-256 %s does not match the pinned fingerprint %s"
+                  % (cert_digest, want_cert))
+        print("signer certificate matched the pinned fingerprint")
     if args.expect == "any":
         # Record only. Used for the evidence files: the semantics of a tampered
         # APK are "must not verify", not "must be rejected with this exact exit
@@ -856,6 +1047,21 @@ def cmd_check_report_files(args):
     return PASS
 
 
+def _apk_zip_layout(blob):
+    """Locate the End Of Central Directory record and its central directory."""
+    end = len(blob)
+    start = max(0, end - (0xFFFF + 22))
+    pos = blob.rfind(b"PK\x05\x06", start)
+    if pos < 0:
+        raise ValueError("no EOCD record found")
+    cd_size = struct.unpack("<I", blob[pos + 12:pos + 16])[0]
+    cd_offset = struct.unpack("<I", blob[pos + 16:pos + 20])[0]
+    if cd_offset + cd_size > end:
+        raise ValueError("central directory %d+%d lies outside the %d byte file"
+                         % (cd_offset, cd_size, end))
+    return {"eocd_offset": pos, "cd_offset": cd_offset, "cd_size": cd_size}
+
+
 def cmd_check_tamper_manifest(args):
     """Prove that the tampered APK still carries the APK Signing Block.
 
@@ -879,7 +1085,10 @@ def cmd_check_tamper_manifest(args):
                 "signing_block_present_before", "signing_block_present_after",
                 "signing_block_offset_before", "signing_block_offset_after",
                 "signing_block_size", "signing_block_schemes",
-                "source_sha256", "tampered_sha256", "tampered_size")
+                "source_sha256", "tampered_sha256", "tampered_size",
+                "central_directory_offset", "central_directory_size",
+                "central_directory_sha256", "central_directory_sha256_after",
+                "signing_block_sha256_before", "signing_block_sha256_after")
     for key in required:
         if key not in doc:
             problems.append("tamper manifest is missing %r" % key)
@@ -922,6 +1131,59 @@ def cmd_check_tamper_manifest(args):
             problems.append("signing block window [%r,%r) is outside the %d byte APK"
                             % (doc["signing_block_offset_before"], end, size))
 
+    if doc["central_directory_sha256"] != doc["central_directory_sha256_after"]:
+        problems.append("the central directory bytes changed during the tamper")
+    if doc.get("central_directory_unchanged") is not True and isinstance(
+            doc.get("central_directory_unchanged"), bool):
+        problems.append("the manifest claims the central directory changed")
+    if os.path.isfile(args.apk):
+        # Independent re-derivation: read the EOCD out of the tampered APK itself and
+        # recompute the digests. The manifest is not trusted to grade its own work.
+        try:
+            with open(args.apk, "rb") as fh:
+                blob = fh.read()
+            layout = _apk_zip_layout(blob)
+        except Exception as exc:  # noqa: BLE001 - unreadable zip layout is a finding
+            problems.append("cannot re-derive the ZIP layout of %s: %s" % (args.apk, exc))
+        else:
+            cd_bytes = blob[layout["cd_offset"]:layout["cd_offset"] + layout["cd_size"]]
+            # The APK Signing Block is defined by the ZIP layout itself: it ends where the
+            # central directory starts, and its last 16 bytes are the magic. The window is
+            # therefore derived from the file, not from the manifest's own arithmetic.
+            block_start = doc["signing_block_offset_after"]
+            block_end = layout["cd_offset"]
+            if blob[block_end - 16:block_end] != b"APK Sig Block 42":
+                problems.append("no 'APK Sig Block 42' magic immediately before the central "
+                                "directory: the APK carries no signing block")
+            if block_start + 8 + doc["signing_block_size"] != block_end:
+                problems.append("the manifest's signing block window [%r,+%r] does not end at "
+                                "the central directory (%d)"
+                                % (block_start, doc["signing_block_size"], block_end))
+            block_bytes = blob[block_start:block_end]
+            recomputed_cd = hashlib.sha256(cd_bytes).hexdigest()
+            recomputed_block = hashlib.sha256(block_bytes).hexdigest()
+            print("re-derived: cd_offset=%d cd_size=%d cd_sha256=%s"
+                  % (layout["cd_offset"], layout["cd_size"], recomputed_cd[:16]))
+            print("re-derived: signing_block_sha256=%s" % recomputed_block[:16])
+            if layout["cd_offset"] != doc["central_directory_offset"]:
+                problems.append("central directory offset in the APK is %d but the manifest "
+                                "says %r" % (layout["cd_offset"],
+                                             doc["central_directory_offset"]))
+            if layout["cd_size"] != doc["central_directory_size"]:
+                problems.append("central directory size in the APK is %d but the manifest "
+                                "says %r" % (layout["cd_size"], doc["central_directory_size"]))
+            if recomputed_cd != doc["central_directory_sha256_after"]:
+                problems.append("recomputed central directory sha256 %s does not match the "
+                                "manifest %s" % (recomputed_cd[:16],
+                                                 str(doc["central_directory_sha256_after"])[:16]))
+            if recomputed_cd != doc["central_directory_sha256"]:
+                problems.append("the central directory in the APK differs from the one the "
+                                "tamper started with")
+            if recomputed_block != doc["signing_block_sha256_after"]:
+                problems.append("recomputed APK Signing Block sha256 does not match the "
+                                "manifest")
+            if recomputed_block != doc["signing_block_sha256_before"]:
+                problems.append("the APK Signing Block bytes changed during the tamper")
     if problems:
         for problem in problems:
             print("  tamper problem: %s" % problem)
@@ -936,7 +1198,8 @@ def cmd_check_tamper_manifest(args):
 
 def cmd_summary(args):
     unit_files = _xml_files(os.path.join(args.artifacts, "unit"))
-    android_files = _xml_files(os.path.join(args.artifacts, "androidTest"))
+    android_files = [p for p in _xml_files(args.artifacts)
+                     if "androidTest" in p.replace("\\", "/")]
     all_files = unit_files + android_files
     if not all_files:
         _fail("no XML under %s -- nothing to summarise" % args.artifacts)
@@ -972,6 +1235,14 @@ def cmd_summary(args):
         "screenshot_duplicates": duplicates,
         "signature_status": os.environ.get("SIGNATURE_STATUS", "NOT CHECKED"),
         "signature_selftest_status": os.environ.get("SIGNATURE_SELFTEST_STATUS", "NOT CHECKED"),
+        "signature_status_class": classify_status(os.environ.get("SIGNATURE_STATUS", "")),
+        "signature_selftest_status_class": classify_status(
+            os.environ.get("SIGNATURE_SELFTEST_STATUS", "")),
+        "release_apk_sha256": _norm_hex(os.environ.get("RELEASE_APK_SHA256", "")),
+        "release_cert_sha256": _norm_hex(os.environ.get("RELEASE_CERT_SHA256", "")),
+        "build_tools_version": os.environ.get("BUILD_TOOLS_VERSION", ""),
+        "xml_integrity_problems": _xml_integrity(all_files),
+        "duplicate_screenshots_fatal": bool(args.fail_on_duplicates),
     }
     for key in ("head_sha", "run_id", "workflow_ref"):
         if not summary[key]:
@@ -992,11 +1263,123 @@ def cmd_summary(args):
     if total["failures"] + total["errors"] > 0:
         _fail("%d failure(s)/error(s) -- refusing to report success"
               % (total["failures"] + total["errors"]))
+    if summary["xml_integrity_problems"]:
+        for problem in summary["xml_integrity_problems"]:
+            print("  xml integrity: %s" % problem)
+        _fail("%d JUnit XML integrity problem(s) -- malformed, mismatched or duplicated XML "
+              "is not evidence" % len(summary["xml_integrity_problems"]))
+    if args.fail_on_duplicates and duplicates:
+        _fail("%d duplicate screenshot(s) reached the summary: the same PNG counted twice "
+              "never adds evidence" % len(duplicates))
     if args.require_screenshots and not files:
         _fail("no screenshots in artifacts -- visual evidence not delivered")
     if args.require_screenshots and len(unique) < args.min_screenshots:
         _fail("%d unique screenshot(s) < required %d (duplicates are not extra evidence)"
               % (len(unique), args.min_screenshots))
+    return PASS
+
+
+def cmd_check_layout(args):
+    """The per-API artifact trees must stay disjoint after the artifact merge."""
+    base = args.dir
+    if not os.path.isdir(base):
+        _fail("artifact root %s does not exist" % base)
+    problems = []
+    if os.path.isdir(os.path.join(base, "androidTest")):
+        problems.append("%s/androidTest exists at the root: the per-API trees were merged "
+                        "into one directory, so one API can overwrite the other" % base)
+    digests = {}
+    for api in args.expect_api:
+        root = os.path.join(base, "api%s" % api)
+        if not os.path.isdir(root):
+            problems.append("missing per-API artifact tree %s" % root)
+            continue
+        xml = _xml_files(os.path.join(root, "androidTest"))
+        if not xml:
+            problems.append("no JUnit XML under %s" % os.path.join(root, "androidTest"))
+        shot = os.path.join(root, "screenshots", "device-pulled", "main-api%s.png" % api)
+        if not os.path.isfile(shot):
+            problems.append("missing device screenshot %s" % shot)
+        manifest = os.path.join(root, "manifests", "screenshot-api%s.json" % api)
+        if not os.path.isfile(manifest):
+            problems.append("missing screenshot manifest %s" % manifest)
+        for path in xml:
+            digest = sha256_file(path)
+            if digest in digests:
+                problems.append("%s is byte-identical to %s in another API tree -- the trees "
+                                "are not independent" % (path, digests[digest]))
+            else:
+                digests[digest] = path
+    for problem in problems:
+        print("  layout problem: %s" % problem)
+    if problems:
+        _fail("%d artifact layout problem(s) under %s" % (len(problems), base))
+    print("artifact layout OK: %d per-API tree(s), no flattened collisions"
+          % len(args.expect_api))
+    return PASS
+
+
+def cmd_check_gate(args):
+    """The final gate: which signature statuses may pass, and on which ref.
+
+    Exit codes are the contract: 0 = the run may go green, 1 = FAIL, 3 = BLOCKED
+    (the tool or the environment could not decide). BLOCKED is never a pass.
+    """
+    ref = args.ref or ""
+    production = bool(re.match(r"^refs/(tags/.+|heads/main)$", ref)) or args.production
+    sig = classify_status(args.signature_status)
+    sel = classify_status(args.selftest_status)
+    print("gate: ref=%r production=%s signature=%r -> %s, selftest=%r -> %s"
+          % (ref, production, args.signature_status, sig, args.selftest_status, sel))
+    hard = {"UNSIGNED", "INVALID", "CERT_MISMATCH", "FAILED", "UNKNOWN"}
+    if sig in hard:
+        _fail("signature status %r is a failure state (%s): an APK in this state must never "
+              "be treated as a release artifact" % (args.signature_status, sig))
+    if sel in {"FAILED", "INVALID", "UNSIGNED"}:
+        _fail("signature selftest status %r is a failure state (%s): the signature gate "
+              "itself did not behave" % (args.selftest_status, sel))
+    apk_sha = _norm_hex(args.apk_sha256)
+    if apk_sha:
+        if len(apk_sha) != 64:
+            _fail("--apk-sha256 %r is not a SHA-256 digest" % args.apk_sha256)
+        files = _iter_files(args.artifacts, ".apk") if args.artifacts else []
+        if args.artifacts:
+            matched = [p for p in files if sha256_file(p) == apk_sha]
+            if not matched:
+                _fail("no APK under %s has the recorded sha256 %s -- the verified APK and "
+                      "the archived APK are not the same file" % (args.artifacts, apk_sha))
+            print("final APK bound to %s (%s)" % (apk_sha[:16], matched[0]))
+    elif production:
+        print("BLOCKED: no APK sha256 was recorded for this run")
+        return BLOCKED
+    if not production:
+        print("GATE: NOT APPLICABLE -- ref %r is not main or a v* tag; the signature status "
+              "is reported but the production gate is not asserted" % ref)
+        return PASS
+    if sig in {"NOT_CHECKED", "BLOCKED", "VERIFIED_UNPINNED"}:
+        print("BLOCKED: production ref %r cannot be accepted with signature status %r"
+              % (ref, args.signature_status))
+        return BLOCKED
+    if sel not in {"VERIFIED"}:
+        print("BLOCKED: production ref %r requires a passing signature selftest, got %r"
+              % (ref, args.selftest_status))
+        return BLOCKED
+    if args.expect_cert_sha256:
+        want = _norm_hex(args.expect_cert_sha256)
+        got = _norm_hex(args.cert_sha256)
+        if len(want) != 64:
+            _fail("--expect-cert-sha256 %r is not a SHA-256 fingerprint" % args.expect_cert_sha256)
+        if not got:
+            print("BLOCKED: no signer certificate fingerprint was recorded")
+            return BLOCKED
+        if got != want:
+            _fail("signer certificate %s does not match the pinned %s" % (got, want))
+        print("signer certificate matched the pinned fingerprint")
+    else:
+        print("BLOCKED: no pinned certificate fingerprint is configured, so identity of the "
+              "signer cannot be asserted")
+        return BLOCKED
+    print("GATE: PASS -- production signature verified, certificate pinned, APK bound")
     return PASS
 
 
@@ -1014,6 +1397,9 @@ def main(argv=None):
     t = sub.add_parser("check-tests", help="reject zero/missing/failing JUnit XML")
     t.add_argument("--dir", required=True)
     t.add_argument("--min-tests", type=int, default=1)
+    t.add_argument("--expect-sha", default="")
+    t.add_argument("--expect-run-id", default="")
+    t.add_argument("--require-manifest", action="store_true")
     t.set_defaults(func=cmd_check_tests)
 
     s = sub.add_parser("check-screenshots", help="require real, non-empty, non-flat PNG evidence")
@@ -1077,6 +1463,8 @@ def main(argv=None):
                    required=True)
     k.add_argument("--apksigner", default="")
     k.add_argument("--report-dir", default="")
+    k.add_argument("--cert-sha256", default="")
+    k.add_argument("--apk-sha256", default="")
     k.set_defaults(func=cmd_check_apk)
 
     r = sub.add_parser("check-report-files",
@@ -1105,7 +1493,26 @@ def main(argv=None):
     m.add_argument("--out", required=True)
     m.add_argument("--require-screenshots", action="store_true")
     m.add_argument("--min-screenshots", type=int, default=1)
+    m.add_argument("--fail-on-duplicates", action="store_true")
     m.set_defaults(func=cmd_summary)
+
+    lay = sub.add_parser("check-layout",
+                         help="require disjoint per-API artifact trees after the merge")
+    lay.add_argument("--dir", required=True)
+    lay.add_argument("--expect-api", action="append", required=True)
+    lay.set_defaults(func=cmd_check_layout)
+
+    g = sub.add_parser("check-gate",
+                       help="decide whether this run may be green, by signature status and ref")
+    g.add_argument("--signature-status", default="")
+    g.add_argument("--selftest-status", default="")
+    g.add_argument("--ref", default="")
+    g.add_argument("--production", action="store_true")
+    g.add_argument("--apk-sha256", default="")
+    g.add_argument("--cert-sha256", default="")
+    g.add_argument("--expect-cert-sha256", default="")
+    g.add_argument("--artifacts", default="")
+    g.set_defaults(func=cmd_check_gate)
 
     args = ap.parse_args(argv)
     return args.func(args)

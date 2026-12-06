@@ -20,6 +20,26 @@ VERIFIER = os.path.join(os.path.dirname(HERE), "verify_evidence.py")
 PASS, FAIL, BLOCKED = 0, 1, 3
 
 results = []
+crashes = []
+
+# A Python traceback means the harness (or the verifier) blew up; it is not a verdict.
+# Before this guard, such a crash exited 1 and was scored as "case correctly expected 1".
+CRASH_MARKERS = ("Traceback (most recent call last)", "SyntaxError:",
+                 "ModuleNotFoundError:", "NameError:", "IndentationError:")
+
+_last_crash = [False]
+
+
+def crashed(output):
+    return any(marker in (output or "") for marker in CRASH_MARKERS)
+
+
+def note_crash(where, output):
+    if crashed(output):
+        tail = (output or "").strip().splitlines()
+        crashes.append((where, tail[-1] if tail else ""))
+        return True
+    return False
 
 
 def run(args, env_extra=None):
@@ -28,7 +48,9 @@ def run(args, env_extra=None):
         env.update(env_extra)
     proc = subprocess.run([sys.executable, VERIFIER] + args, capture_output=True,
                           text=True, env=env)
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
+    out = (proc.stdout + proc.stderr).strip()
+    _last_crash[0] = note_crash("verifier " + " ".join(args[:2]), out)
+    return proc.returncode, out
 
 
 def junit(path, tests=0, failures=0, errors=0, skipped=0):
@@ -41,10 +63,33 @@ def junit(path, tests=0, failures=0, errors=0, skipped=0):
         fh.write('</testsuite>\n')
 
 
+def verdict_consistent(expectation, out):
+    """The exit code must be accompanied by the matching verdict word.
+
+    FAIL (1) must say FAIL:, BLOCKED (3) must say BLOCKED:, PASS (0) must say neither.
+    Without this, "did not pass" and "crashed" and "blocked" are all indistinguishable.
+    """
+    text = out or ""
+    if expectation == PASS:
+        return "FAIL:" not in text and "BLOCKED:" not in text
+    if expectation == FAIL:
+        return "FAIL:" in text
+    if expectation == BLOCKED:
+        return "BLOCKED:" in text
+    return True
+
+
 def case(name, expectation, args, env_extra=None):
     code, out = run(args, env_extra)
     ok = code == expectation
-    results.append((name, expectation, code, ok, out.splitlines()[-1] if out else ""))
+    reason = ""
+    if ok and _last_crash[0]:
+        ok, reason = False, "python traceback -- crash, not a verdict"
+    elif ok and not verdict_consistent(expectation, out):
+        ok, reason = False, "exit code %d without the matching verdict word" % expectation
+    if not ok and not reason:
+        reason = (out.splitlines() or [""])[-1]
+    results.append((name, expectation, code, ok, reason))
     return ok
 
 
@@ -170,7 +215,9 @@ def stub_apksigner(path, mode):
 
 def run_tool(script, args):
     proc = subprocess.run([sys.executable, script] + args, capture_output=True, text=True)
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
+    out = (proc.stdout + proc.stderr).strip()
+    note_crash("tool " + os.path.basename(script), out)
+    return proc.returncode, out
 
 
 def check(name, ok, detail=""):
@@ -891,6 +938,252 @@ def main():
 
     shutil.rmtree(tmp, ignore_errors=True)
 
+    # 86-   targeted regression cases for the hardening fixes
+    # ------------------------------------------------------------------ #
+    reg = os.path.join(tmp, "regression")
+    os.makedirs(reg, exist_ok=True)
+    WF = os.path.join(os.path.dirname(os.path.dirname(HERE)), ".github", "workflows",
+                      "android-ci.yml")
+    GITENV = {"GITHUB_SHA": SHA, "GITHUB_RUN_ID": RUN_ID, "GITHUB_RUN_ATTEMPT": "1",
+              "GITHUB_WORKFLOW_REF": "baroisaac18-hub/marvis-android-ci-fixture/"
+                                     ".github/workflows/android-ci.yml@refs/heads/hardening"}
+
+    # ---- T1: a crash is not a verdict --------------------------------- #
+    unit_dir = os.path.join(reg, "unit")
+    junit(os.path.join(unit_dir, "TEST-unit.xml"), tests=1)
+    boom = os.path.join(reg, "boom-verifier.py")
+    with open(boom, "w", encoding="utf-8") as fh:
+        fh.write("raise RuntimeError('boom')\n")
+    quiet = os.path.join(reg, "quiet-verifier.py")
+    with open(quiet, "w", encoding="utf-8") as fh:
+        fh.write("import sys\nsys.exit(1)\n")
+
+    def probe_expectation(verifier, expectation, args):
+        """Score one hypothetical case without recording it in the suite."""
+        saved = globals()["VERIFIER"]
+        globals()["VERIFIER"] = verifier
+        code, out = run(args)
+        ok = (code == expectation and not _last_crash[0]
+              and verdict_consistent(expectation, out))
+        globals()["VERIFIER"] = saved
+        del crashes[:]
+        return ok, code
+
+    probe_args = ["check-tests", "--dir", unit_dir, "--min-tests", "1"]
+    ok, code = probe_expectation(boom, FAIL, probe_args)
+    check("R01 a crashing verifier cannot satisfy a negative case", code == FAIL and not ok,
+          "exit %r from a traceback was scored as a legitimate rejection" % code)
+    ok, code = probe_expectation(quiet, FAIL, probe_args)
+    check("R02 exit 1 without a FAIL verdict is not a rejection", code == FAIL and not ok,
+          "a silent exit 1 was scored as a rejection")
+
+    # ---- T2/T9/T10: gate vocabulary, cert pin, APK binding ------------ #
+    art = os.path.join(reg, "artifacts")
+    rel_apk = os.path.join(art, "release", "app-release.apk")
+    os.makedirs(os.path.dirname(rel_apk), exist_ok=True)
+    with open(rel_apk, "wb") as fh:
+        fh.write(b"PK\x03\x04release-candidate" + b"x" * 64)
+    apk_sha = sha256(rel_apk)
+    pin = "ab" * 32
+    gate = ["check-gate", "--ref", "refs/heads/main", "--artifacts", art,
+            "--apk-sha256", apk_sha]
+
+    case("R03 a production ref with NOT CHECKED signature is BLOCKED, not green", BLOCKED,
+         ["check-gate", "--signature-status", "NOT CHECKED (release job not run)",
+          "--selftest-status", "VERIFIED"] + gate[1:])
+    case("R04 a production ref with an UNSIGNED APK fails the gate", FAIL,
+         ["check-gate", "--signature-status", "UNSIGNED",
+          "--selftest-status", "VERIFIED"] + gate[1:])
+    case("R05 a production ref with an INVALID APK fails the gate", FAIL,
+         ["check-gate", "--signature-status", "INVALID",
+          "--selftest-status", "VERIFIED"] + gate[1:])
+    case("R06 an unavailable apksigner is BLOCKED, never green", BLOCKED,
+         ["check-gate", "--signature-status", "BLOCKED (apksigner unavailable)",
+          "--selftest-status", "VERIFIED"] + gate[1:])
+    case("R07 VERIFIED without a pinned certificate is BLOCKED on a tag", BLOCKED,
+         ["check-gate", "--signature-status", "VERIFIED (certificate not pinned)",
+          "--selftest-status", "VERIFIED", "--ref", "refs/tags/v1.2.3",
+          "--artifacts", art, "--apk-sha256", apk_sha])
+    case("R08 VERIFIED without a passing signature selftest is BLOCKED", BLOCKED,
+         ["check-gate", "--signature-status", "VERIFIED",
+          "--selftest-status", "NOT CHECKED (selftest job not run)"] + gate[1:])
+    case("R09 VERIFIED with no recorded certificate is BLOCKED, not green", BLOCKED,
+         ["check-gate", "--signature-status", "VERIFIED", "--selftest-status", "VERIFIED",
+          "--expect-cert-sha256", pin] + gate[1:])
+    case("R10 a signer certificate that does not match the pin fails the gate", FAIL,
+         ["check-gate", "--signature-status", "VERIFIED", "--selftest-status", "VERIFIED",
+          "--expect-cert-sha256", pin, "--cert-sha256", "cd" * 32] + gate[1:])
+    case("R11 VERIFIED + selftest + pinned cert + bound APK passes", PASS,
+         ["check-gate", "--signature-status", "VERIFIED", "--selftest-status", "VERIFIED",
+          "--expect-cert-sha256", pin, "--cert-sha256", pin] + gate[1:])
+    case("R12 an APK hash that is not in the artifacts fails the gate", FAIL,
+         ["check-gate", "--signature-status", "VERIFIED", "--selftest-status", "VERIFIED",
+          "--apk-sha256", "0" * 64, "--ref", "refs/heads/main", "--artifacts", art])
+    case("R13 a feature branch reports NOT CHECKED without failing", PASS,
+         ["check-gate", "--ref", "refs/heads/hardening/android-ci-d1-d7",
+          "--signature-status", "NOT CHECKED (release job not run)",
+          "--selftest-status", "NOT CHECKED (selftest job not run)",
+          "--artifacts", art, "--apk-sha256", apk_sha])
+
+    # ---- T4: JUnit XML bound to commit and run ------------------------ #
+    coll = os.path.join(reg, "collected")
+    case("R14 collect records commit sha, run id and per-file sha256", PASS,
+         ["collect", "--dest", coll, "--label", "unit",
+          "--pattern", os.path.join(unit_dir, "*.xml"), "--min-files", "1"],
+         env_extra=GITENV)
+    case("R15 collected XML passes when bound to the expected sha and run", PASS,
+         ["check-tests", "--dir", coll, "--min-tests", "1", "--require-manifest",
+          "--expect-sha", SHA, "--expect-run-id", RUN_ID])
+    case("R16 collected XML from another commit is rejected", FAIL,
+         ["check-tests", "--dir", coll, "--min-tests", "1",
+          "--expect-sha", "0" * 40])
+    case("R17 collected XML from another run id is rejected", FAIL,
+         ["check-tests", "--dir", coll, "--min-tests", "1",
+          "--expect-run-id", "99999999"])
+    coll_nb = os.path.join(reg, "collected-unbound")
+    case("R18 collect without CI variables is refused (no unbound evidence)", FAIL,
+         ["collect", "--dest", coll_nb, "--label", "unit",
+          "--pattern", os.path.join(unit_dir, "*.xml"), "--min-files", "1"])
+    case("R19 unbound XML cannot satisfy an expected sha", FAIL,
+         ["check-tests", "--dir", coll_nb, "--min-tests", "1",
+          "--expect-sha", SHA])
+    coll_edit = os.path.join(reg, "collected-edited")
+    os.makedirs(coll_edit, exist_ok=True)
+    with open(os.path.join(coll, "collect-manifest.json"), encoding="utf-8") as fh:
+        man_doc = json.load(fh)
+    src_xml = man_doc["copied"][0]["dest"]
+    rel_xml = os.path.relpath(src_xml, coll)
+    with open(src_xml, encoding="utf-8") as fh:
+        body = fh.read()
+    edited_xml = os.path.join(coll_edit, rel_xml)
+    os.makedirs(os.path.dirname(edited_xml), exist_ok=True)
+    with open(edited_xml, "w", encoding="utf-8") as fh:
+        fh.write(body + "\n<!-- edited after collection -->\n")
+    man_doc["head_sha"] = SHA
+    man_doc["run_id"] = RUN_ID
+    for entry in man_doc.get("copied", []):
+        entry["dest"] = os.path.join(coll_edit, os.path.relpath(entry["dest"], coll))
+    with open(os.path.join(coll_edit, "collect-manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(man_doc, fh, indent=2)
+    case("R20 XML edited after collection no longer matches its manifest", FAIL,
+         ["check-tests", "--dir", coll_edit, "--min-tests", "1",
+          "--require-manifest", "--expect-sha", SHA])
+    malformed = os.path.join(reg, "malformed")
+    os.makedirs(malformed, exist_ok=True)
+    with open(os.path.join(malformed, "TEST-bad.xml"), "w", encoding="utf-8") as fh:
+        fh.write("<testsuite><testcase></testsuite>")
+    case("R21 malformed JUnit XML is rejected instead of counted", FAIL,
+         ["check-tests", "--dir", malformed, "--min-tests", "1"])
+
+    # ---- T3: per-API artifact trees must not collide ------------------ #
+    layout = os.path.join(reg, "layout")
+    for api in ("26", "34"):
+        root = os.path.join(layout, "api" + api)
+        xml_path = os.path.join(root, "androidTest", "TEST-emulator-5554 - %s-_app-.xml"
+                                % ("8.0.0" if api == "26" else "14"))
+        junit(xml_path, tests=1)
+        # The two API runs must not produce byte-identical evidence; a real run embeds the
+        # device fingerprint, so the fixture does the same and the duplicate check stays honest.
+        with open(xml_path, "a", encoding="utf-8") as fh:
+            fh.write("<!-- device: sdk=%s -->\n" % api)
+        write_png(os.path.join(root, "screenshots", "device-pulled", "main-api" + api + ".png"),
+                  320, 480, lambda x, y: (10, 20, 30))
+        os.makedirs(os.path.join(root, "manifests"), exist_ok=True)
+        with open(os.path.join(root, "manifests", "screenshot-api" + api + ".json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"api_level": int(api)}, fh)
+    case("R22 per-API artifact trees are accepted side by side", PASS,
+         ["check-layout", "--dir", layout, "--expect-api", "26", "--expect-api", "34"])
+    flat = os.path.join(reg, "flat")
+    os.makedirs(os.path.join(flat, "androidTest"), exist_ok=True)
+    junit(os.path.join(flat, "androidTest", "TEST-x.xml"), tests=1)
+    case("R23 a flattened androidTest tree is rejected (the real collision)", FAIL,
+         ["check-layout", "--dir", flat, "--expect-api", "26"])
+
+    # ---- T5: duplicate screenshots are not extra evidence ------------- #
+    dup = os.path.join(reg, "dup")
+    junit(os.path.join(dup, "unit", "TEST-u.xml"), tests=1)
+    shot_dir = os.path.join(dup, "api34", "screenshots")
+    one = os.path.join(shot_dir, "device-pulled", "main-api34.png")
+    write_png(one, 320, 480, lambda x, y: (12 + x % 40, 34, 56))
+    os.makedirs(os.path.join(shot_dir, "runner-captures"), exist_ok=True)
+    with open(one, "rb") as fh:
+        same = fh.read()
+    with open(os.path.join(shot_dir, "runner-captures", "post-tests-api34.png"), "wb") as fh:
+        fh.write(same)
+    case("R24 duplicate screenshots fail the summary when required", FAIL,
+         ["summary", "--artifacts", dup, "--out", os.path.join(reg, "s1.json"),
+          "--require-screenshots", "--min-screenshots", "2", "--fail-on-duplicates"])
+    case("R25 duplicates are reported (not fatal) when not required", PASS,
+         ["summary", "--artifacts", dup, "--out", os.path.join(reg, "s2.json")],
+         env_extra=GITENV)
+    case("R26 an unbound summary is refused instead of published", FAIL,
+         ["summary", "--artifacts", dup, "--out", os.path.join(reg, "s3.json")])
+
+    # ---- T6: the central directory claim must be re-derivable --------- #
+    tb2 = os.path.join(reg, "tamper2")
+    os.makedirs(tb2, exist_ok=True)
+    tamper = os.path.join(os.path.dirname(HERE), "tamper_apk.py")
+    src2 = os.path.join(tb2, "signed.apk")
+    dst2 = os.path.join(tb2, "tampered.apk")
+    man2 = os.path.join(tb2, "tamper.json")
+    build_apk(src2)
+    rc, out = run_tool(tamper, ["--src", src2, "--dst", dst2, "--manifest", man2])
+    check("R27 the tamper tool emits its own central directory digests", rc == 0,
+          out[-200:])
+    with open(man2, encoding="utf-8") as fh:
+        lie = json.load(fh)
+    lie["central_directory_sha256_after"] = "f" * 64
+    lie_path = os.path.join(tb2, "tamper-lie.json")
+    with open(lie_path, "w", encoding="utf-8") as fh:
+        json.dump(lie, fh, indent=2)
+    case("R28 a false central-directory claim is caught by re-derivation", FAIL,
+         ["check-tamper-manifest", "--manifest", lie_path, "--apk", dst2])
+
+    # ---- T7/T8: APK bytes and apksigner provenance -------------------- #
+    plain = os.path.join(reg, "plain.apk")
+    build_apk(plain)
+    signer_ok = os.path.join(reg, "signer-ok.sh")
+    stub_apksigner(signer_ok, "ok")
+    case("R29 check-apk accepts the recorded APK sha256", PASS,
+         ["check-apk", "--apk", plain, "--expect", "signed", "--apksigner", signer_ok,
+          "--apk-sha256", sha256(plain),
+          "--report-dir", os.path.join(reg, "apk-ok")])
+    case("R30 check-apk rejects a recorded sha256 for another file", FAIL,
+         ["check-apk", "--apk", plain, "--expect", "signed", "--apksigner", signer_ok,
+          "--apk-sha256", "1" * 64,
+          "--report-dir", os.path.join(reg, "apk-bad")])
+
+    # ---- T7/T8 at the source level: what the scripts are allowed to do - #
+    with open(WF, encoding="utf-8") as fh:
+        wf_text = fh.read()
+    check("R31 the workflow pins Build Tools instead of taking the newest",
+          'build-tools/$BUILD_TOOLS_VERSION' in wf_text
+          and 'sort -V | tail -n 1' not in wf_text,
+          "apksigner would otherwise change silently between runs")
+    check("R32 the workflow gate consumes the committed status vocabulary",
+          "check-gate" in wf_text and "--signature-status \"$SIGNATURE_STATUS\"" in wf_text
+          and "--expect-cert-sha256" in wf_text,
+          "the release gate must read the recorded statuses, not a badge")
+    check("R33 the workflow binds JUnit evidence to sha and run id",
+          wf_text.count("--expect-sha \"$GITHUB_SHA\"") >= 3
+          and wf_text.count("--expect-run-id \"$GITHUB_RUN_ID\"") >= 2,
+          "check-tests must assert the commit and run, not only the file count")
+    check("R34 the workflow proves the per-API trees did not collide",
+          "check-layout" in wf_text and "ci-artifacts/api${{ matrix.api-level }}" in wf_text,
+          "API 26 and API 34 must not share an artifact path")
+    with open(os.path.join(os.path.dirname(HERE), "signature_selftest.sh"),
+              encoding="utf-8") as fh:
+        selftest_text = fh.read()
+    check("R35 the selftest requires an explicit Build Tools version",
+          "BUILD_TOOLS_VERSION" in selftest_text
+          and "command -v apksigner" not in selftest_text,
+          "a fallback apksigner makes the verdict unreproducible")
+    check("R36 the selftest cross-checks the key certificate and APK digest",
+          "cert-sha256" in selftest_text and "apk-sha256" in selftest_text,
+          "the selftest would otherwise not prove which APK and which key were used")
+
+
     width = max(len(r[0]) for r in results)
     print("%-*s  %-8s %-8s %s" % (width, "case", "expect", "actual", "verdict"))
     failed = 0
@@ -900,8 +1193,14 @@ def main():
                                         "" if ok else "  <- " + detail))
         if not ok:
             failed += 1
-    print("\ncases=%d matched=%d mismatched=%d" % (len(results), len(results) - failed, failed))
-    return 1 if failed else 0
+    # ------------------------------------------------------------------ #
+    if crashes:
+        print("\nHARNESS CRASHES (%d) -- a traceback is not a verdict:" % len(crashes))
+        for where, last in crashes:
+            print("  %s -> %s" % (where, last))
+    print("\ncases=%d matched=%d mismatched=%d crashes=%d"
+          % (len(results), len(results) - failed, failed, len(crashes)))
+    return 1 if (failed or crashes) else 0
 
 
 if __name__ == "__main__":

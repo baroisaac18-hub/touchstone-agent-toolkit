@@ -46,18 +46,26 @@ require_file() {  # path
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-BT="$(ls -d "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"/build-tools/* 2>/dev/null \
-  | sort -V | tail -n 1)"
+SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+PINNED_BT="${BUILD_TOOLS_VERSION:-}"
+# The version is pinned, never "whatever sorts last": a different Build Tools directory
+# is a different apksigner, and a verdict must name the tool that produced it.
+if [ -z "$PINNED_BT" ]; then
+  echo "BLOCKED: BUILD_TOOLS_VERSION is unset, so apksigner cannot be pinned to a version"
+  exit 3
+fi
+BT="$SDK_ROOT/build-tools/$PINNED_BT"
 APKSIGNER="$BT/apksigner"
 ZIPALIGN="$BT/zipalign"
 if [ ! -x "$APKSIGNER" ]; then
-  APKSIGNER="$(command -v apksigner || true)"
-fi
-if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
-  echo "BLOCKED: apksigner is unavailable in build-tools '$BT' -- signature selftest cannot run"
+  echo "BLOCKED: apksigner is unavailable at the pinned path $APKSIGNER"
   exit 3
 fi
-echo "apksigner: $APKSIGNER"
+APKSIGNER_VERSION="$("$APKSIGNER" --version 2>&1 | head -n 1 | tr -d '\r')"
+export PINNED_BUILD_TOOLS="$PINNED_BT"
+export PINNED_APKSIGNER="$APKSIGNER"
+export PINNED_APKSIGNER_VERSION="$APKSIGNER_VERSION"
+echo "apksigner: $APKSIGNER (version: $APKSIGNER_VERSION, build-tools: $PINNED_BT)"
 "$APKSIGNER" --version || true
 
 # ---------------------------------------------------------------------------
@@ -157,11 +165,12 @@ PY
 # 5. classify every artefact; the gate must accept the signed one and reject
 #    the unsigned and the tampered ones
 # ---------------------------------------------------------------------------
-expect_rc() {  # name apk expected_exit expect_flag
+expect_rc() {  # name apk expected_exit expect_flag [extra verifier args...]
   local name="$1" apk="$2" want="$3" flag="$4" rc
+  shift 4
   set +e
   python3 ci/verify_evidence.py check-apk --apk "$apk" --expect "$flag" \
-    --apksigner "$APKSIGNER" --report-dir "$OUT"
+    --apksigner "$APKSIGNER" --report-dir "$OUT" "$@"
   rc=$?
   set -e
   echo "${name}_rc=$rc (expected $want) : $apk"
@@ -171,9 +180,55 @@ expect_rc() {  # name apk expected_exit expect_flag
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 4b. certificate identity. The keystore says which certificate was created; the
+#     signed APK says which certificate signed it. Both must be the same SHA-256,
+#     and that fingerprint is what the verifier is then pinned to.
+# ---------------------------------------------------------------------------
+extract_sha() {  # file pattern -> normalised hex, empty when absent
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+path, pattern = sys.argv[1], sys.argv[2]
+try:
+    text = open(path, encoding="utf-8", errors="replace").read()
+except OSError:
+    text = ""
+match = re.search(pattern + r"\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31})", text)
+print(match.group(1).replace(":", "").lower() if match else "")
+PY
+}
+KEYSTORE_CERT_SHA256="$(extract_sha "$OUT/test-key-info.txt" "SHA-?256:")"
+if [ -z "$KEYSTORE_CERT_SHA256" ]; then
+  fail "the keystore listing carries no SHA-256 fingerprint: the signer identity is unknown"
+fi
+export TEST_KEY_CERT_SHA256="$KEYSTORE_CERT_SHA256"
+echo "keystore certificate SHA-256: $KEYSTORE_CERT_SHA256"
+
+set +e
+"$APKSIGNER" verify --print-certs "$OUT/test-signed.apk" > "$OUT/apksigner-cert-signed.txt" 2>&1
+CERT_PRINT_RC=$?
+set -e
+cat "$OUT/apksigner-cert-signed.txt"
+if [ "$CERT_PRINT_RC" -ne 0 ]; then
+  fail "apksigner verify --print-certs rejected the signed test APK (rc=$CERT_PRINT_RC)"
+fi
+APK_CERT_SHA256="$(extract_sha "$OUT/apksigner-cert-signed.txt" \
+  "Signer #1 certificate SHA-256 digest:")"
+TEST_SIGNED_SHA256="$(sha256sum "$OUT/test-signed.apk" | cut -d' ' -f1)"
+export TEST_SIGNED_SHA256
+echo "signed APK certificate SHA-256: $APK_CERT_SHA256"
+echo "signed APK SHA-256: $TEST_SIGNED_SHA256"
+if [ -z "$APK_CERT_SHA256" ]; then
+  fail "apksigner reported no signer certificate fingerprint for the signed APK"
+fi
+if [ "$KEYSTORE_CERT_SHA256" != "$APK_CERT_SHA256" ]; then
+  fail "the APK signer certificate ($APK_CERT_SHA256) is not the certificate in the test keystore ($KEYSTORE_CERT_SHA256)"
+fi
+
 # Hard assertions: the signed APK is accepted, and both broken samples are
 # rejected by the same gate.
-expect_rc "signed_accepted"     "$OUT/test-signed.apk"   0 signed
+expect_rc "signed_accepted"     "$OUT/test-signed.apk"   0 signed \
+  --cert-sha256 "$KEYSTORE_CERT_SHA256" --apk-sha256 "$TEST_SIGNED_SHA256"
 # The unsigned sample must be refused by apksigner *and* classified UNSIGNED.
 # A bare non-zero exit code is not evidence -- that was the reviewed defect.
 expect_rc "unsigned_classified" "$OUT/test-unsigned.apk" 0 unsigned
@@ -181,6 +236,22 @@ expect_rc "unsigned_classified" "$OUT/test-unsigned.apk" 0 unsigned
 # "tampered": rc!=0 AND verdict INVALID. UNSIGNED (the test destroyed the
 # signing block) or NOT VERIFIED (cause unprovable) both fail this line.
 expect_rc "tampered_rejected"   "$OUT/test-tampered.apk" 0 tampered
+
+# ---------------------------------------------------------------------------
+# 5b. negative controls: prove the gate fails when evidence is wrong, instead of
+#     trusting that it would. These are not new feature tests; they are the
+#     checks that the two assertions above cannot pass by accident.
+# ---------------------------------------------------------------------------
+cp "$OUT/test-tampered.apk" "$OUT/test-tampered-copy.apk"
+expect_rc "negative_copy_still_invalid" "$OUT/test-tampered-copy.apk" 0 tampered
+head -c 3000 "$OUT/test-signed.apk" > "$OUT/test-truncated.apk"
+expect_rc "negative_truncated_not_signed" "$OUT/test-truncated.apk" 1 signed
+# A signed APK cannot be accepted when the expected certificate is someone else's.
+expect_rc "negative_cert_pin_mismatch" "$OUT/test-signed.apk" 1 signed \
+  --cert-sha256 "$(printf 'AB%.0s' $(seq 32))"
+# A signed APK cannot be accepted when the recorded APK digest is not its own.
+expect_rc "negative_apk_sha_mismatch" "$OUT/test-signed.apk" 1 signed \
+  --apk-sha256 "$(printf 'CD%.0s' $(seq 32))"
 
 # The tampered sample: its rejection is asserted above. Whether the classifier
 # can name the reason (INVALID) is recorded separately. The reviewed revision
@@ -214,7 +285,10 @@ fi
   echo "- run_id: ${GITHUB_RUN_ID:-unknown}"
   echo "- workflow_ref: ${GITHUB_WORKFLOW_REF:-unknown}"
   echo "- keystore: throw-away RSA-2048 key generated in this run (validity 1 day)"
-  echo "- apksigner: $("$APKSIGNER" --version 2>/dev/null | head -n1)"
+  echo "- build-tools: ${PINNED_BUILD_TOOLS} (pinned; not 'newest available')"
+  echo "- apksigner: ${PINNED_APKSIGNER} (version: ${PINNED_APKSIGNER_VERSION})"
+  echo "- test key certificate SHA-256: ${TEST_KEY_CERT_SHA256}"
+  echo "- signed APK SHA-256: ${TEST_SIGNED_SHA256}"
   echo "- apks: test-signed.apk / test-unsigned.apk / test-tampered.apk"
   echo "- exit codes:${RCS}"
   echo "- tampered APK: one byte of a stored entry flipped in place; APK Signing Block"
@@ -247,6 +321,14 @@ report = {
     "head_sha": os.environ.get("GITHUB_SHA", ""),
     "run_id": os.environ.get("GITHUB_RUN_ID", ""),
     "workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF", ""),
+    "build_tools_version": os.environ.get("PINNED_BUILD_TOOLS", ""),
+    "apksigner_path": os.environ.get("PINNED_APKSIGNER", ""),
+    "apksigner_version": os.environ.get("PINNED_APKSIGNER_VERSION", ""),
+    "test_key_cert_sha256": os.environ.get("TEST_KEY_CERT_SHA256", ""),
+    "signed_apk_sha256": os.environ.get("TEST_SIGNED_SHA256", ""),
+    "apk_sha256": {name: sha(os.path.join(out, name))
+                   for name in ("test-signed.apk", "test-unsigned.apk", "test-tampered.apk")
+                   if os.path.isfile(os.path.join(out, name))},
     "key_type": "throw-away test key (RSA-2048, validity 1 day, generated in run)",
     "production_signing_verified": False,
     "note": "This selftest proves the test-key signing path and the rejection of "
@@ -259,6 +341,19 @@ report = {
                                   and tampered_verdict == "INVALID"),
         "unsigned_apk_rejected_and_classified": rcs.get("unsigned_classified") == "0",
         "tampered_apk_rejected_on_signature": rcs.get("tampered_rejected") == "0",
+        # Negative controls: each must FAIL the gate, so a broken gate cannot
+        # masquerade as a passing one.
+        "negative_controls": {
+            "identical_copy_is_still_invalid": rcs.get("negative_copy_still_invalid") == "0",
+            "truncated_apk_is_not_accepted": rcs.get("negative_truncated_not_signed") == "1",
+            "certificate_pin_mismatch_is_rejected": rcs.get("negative_cert_pin_mismatch") == "1",
+            "apk_sha256_mismatch_is_rejected": rcs.get("negative_apk_sha_mismatch") == "1",
+        },
+        "negative_controls_all_passed": all(
+            rcs.get(k) == v for k, v in (("negative_copy_still_invalid", "0"),
+                                         ("negative_truncated_not_signed", "1"),
+                                         ("negative_cert_pin_mismatch", "1"),
+                                         ("negative_apk_sha_mismatch", "1"))),
     },
     "signature_verdicts": {
         "test-signed.apk": "SIGNED",
@@ -274,6 +369,12 @@ report = {
         "signing_block_offset_before": tamper["signing_block_offset_before"],
         "signing_block_offset_after": tamper["signing_block_offset_after"],
         "signing_block_schemes": tamper["signing_block_schemes"],
+        "central_directory_offset": tamper.get("central_directory_offset"),
+        "central_directory_size": tamper.get("central_directory_size"),
+        "central_directory_sha256": tamper.get("central_directory_sha256"),
+        "central_directory_sha256_after": tamper.get("central_directory_sha256_after"),
+        "signing_block_sha256_before": tamper.get("signing_block_sha256_before"),
+        "signing_block_sha256_after": tamper.get("signing_block_sha256_after"),
         "central_directory_unchanged": tamper["central_directory_unchanged"],
         "rejection_reason_status": tampered_status,
     },

@@ -23,10 +23,13 @@ API="${1:?usage: run_instrumentation.sh <api-level>}"
 SERIAL="${ADB_SERIAL:-emulator-5554}"
 PKG="${APP_PACKAGE:-com.marvis.cifixture}"
 DEVICE_DIR="/sdcard/Android/data/${PKG}/files/additional_test_output/screenshots"
-SHOTS="ci-artifacts/screenshots"
-LOGS="ci-artifacts/logs"
+# Per-API artifact root: API 26 and API 34 runs are uploaded as separate artifacts and
+# later downloaded side by side, so they must not share any path inside the archive.
+ART="ci-artifacts/api${API}"
+SHOTS="$ART/screenshots"
+LOGS="$ART/logs"
 
-mkdir -p "$SHOTS/runner-captures" "$SHOTS/device-pulled" ci-artifacts/androidTest "$LOGS"
+mkdir -p "$SHOTS/runner-captures" "$SHOTS/device-pulled" "$ART/androidTest" "$LOGS"
 
 echo "=== emulator boot proof (D3) ==="
 python3 ci/verify_evidence.py check-boot --serial "$SERIAL" --timeout 420
@@ -85,7 +88,7 @@ find "$SHOTS/device-pulled" -maxdepth 1 -name '*.png' -printf '%p %s bytes\n' 2>
 echo "=== bind every device screenshot to test / API / commit / run ==="
 # A PNG is only evidence when it can be traced to the test case that produced it,
 # to this API level, to this commit and to this workflow run.
-mkdir -p ci-artifacts/manifests
+mkdir -p "$ART/manifests"
 SDK_INT="$(adb -s "$SERIAL" shell getprop ro.build.version.sdk | tr -d '\r')"
 python3 ci/verify_evidence.py manifest \
   --dir "$SHOTS/device-pulled" \
@@ -94,7 +97,7 @@ python3 ci/verify_evidence.py manifest \
   --serial "$SERIAL" \
   --test-class "${TEST_CLASS:-com.marvis.cifixture.SmokeTest}" \
   --test-method "${TEST_METHOD:-launchActivityAndCaptureScreenshot}" \
-  --out "ci-artifacts/manifests/screenshot-api${API}.json"
+  --out "$ART/manifests/screenshot-api${API}.json"
 echo "screenshot_manifest_rc=$?"
 
 echo "=== screenshot inventory (total vs unique by SHA-256) ==="
