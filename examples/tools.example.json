@@ -1,0 +1,4 @@
+[
+  {"type":"function","function":{"name":"observe_screen","description":"Read the current screen as a node tree. Read-only, no mutation.","parameters":{"type":"object","properties":{"depth":{"type":"integer"}},"required":[]}}},
+  {"type":"function","function":{"name":"tap_element","description":"Tap exactly one element on the current screen after explicit approval.","parameters":{"type":"object","properties":{"target_key":{"type":"string"},"label":{"type":"string"}},"required":["target_key"]}}}
+]
