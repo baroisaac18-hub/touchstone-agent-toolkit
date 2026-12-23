@@ -81,18 +81,19 @@ claims to reject.
 
 ## Provenance
 
-This toolkit is original work written for this repository. It is not a copy of any article, course, or
+The content of `skills/`, `tools/`, and `examples/` is original work written for this
+repository. Third-party collections under `vendored/` are attributed separately and are not original
+here. It is not a copy of any article, course, or
 knowledge base. The design rules above were informed by common practice in agent engineering; no
 third-party text, code, or dataset was reproduced here. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the
 same rule applied to contributions.
 
-## Legacy Android fixture
+## Third-party skills
 
-The `app/`, `gradle/`, `gradlew*`, `settings.gradle`, `build.gradle`, and
-`.github/workflows/android-ci.yml` entries are left over from an earlier phase when this repository was
-an Android CI fixture. They are **not** part of the toolkit and do not affect the checks above. Their
-package name is still `com.marvis.cifixture` and their workflow is still `android-ci`; neither has been
-renamed, because renaming would break the fixture history it exists to preserve.
+`vendored/` holds two collections written by other people, kept unmodified with their licenses:
+`agent-skills` (MIT, (c) 2025 Addy Osmani) and `graphify-skill` (Apache-2.0). They are **not** covered by
+this repository's validator and are not claimed to meet its rules - see
+[`vendored/README.md`](vendored/README.md) for the exact validation results and the reason.
 
 ## Contributing
 
