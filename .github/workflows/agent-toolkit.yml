@@ -1,0 +1,43 @@
+name: agent-toolkit
+
+# Verifies the agent toolkit itself: every skill package is well formed, every tool
+# definition matches its schema, and every check still refuses bad input.
+# Nothing here needs a key, a network call, or an Android SDK.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: validate-skills-and-tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate skill packages
+        run: python3 tools/validate_skill.py skills
+
+      - name: Validate tool definitions
+        run: python3 tools/check_tool_schema.py examples/tools.example.json
+
+      - name: Self-tests must fail closed
+        run: bash tools/selftest.sh
