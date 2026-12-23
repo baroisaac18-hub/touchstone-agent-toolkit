@@ -3,6 +3,8 @@
 Reusable, testable pieces for people who build AI agents: skills an agent can load, and small tools
 that check the things agents usually get wrong.
 
+[![agent-toolkit](https://github.com/baroisaac18-hub/agent-ai-android-ci-fixture/actions/workflows/agent-toolkit.yml/badge.svg)](https://github.com/baroisaac18-hub/agent-ai-android-ci-fixture/actions/workflows/agent-toolkit.yml)
+
 Everything here is dependency-free Python 3 (standard library only) or plain Markdown. Nothing phones
 home, nothing needs a key.
 
@@ -12,6 +14,7 @@ home, nothing needs a key.
 skills/          agent skills, one directory each, SKILL.md inside
 tools/           validators and summarisers, each with a self-test
 examples/        sample inputs used by the tests
+.github/workflows/agent-toolkit.yml   runs the three checks on every push and pull request
 ```
 
 ### Skills
@@ -25,7 +28,8 @@ examples/        sample inputs used by the tests
 | [`mcp-tool-integration`](skills/mcp-tool-integration/SKILL.md) | Wire a tool server in with schemas that can be validated |
 
 Each skill is a directory with `SKILL.md`: front matter (`name`, `description`) and a body an agent
-reads when the description matches the task.
+reads when the description matches the task. Loading a skill costs context, so the description is the
+only part always visible — it has to say when to use the skill, not what the skill is.
 
 ### Tools
 
@@ -63,6 +67,10 @@ Run all self-tests:
 bash tools/selftest.sh
 ```
 
+Expected output ends with `selftest: all cases behaved as expected` and exits `0`. Each case in the
+self-test is written to fail before the tool exists, so a passing run means the tool rejects what it
+claims to reject.
+
 ## Design rules this repository follows
 
 1. **A check must be proven to reject.** Each tool is tested against a deliberately broken input, not
@@ -71,11 +79,27 @@ bash tools/selftest.sh
 3. **Standard library only.** A validator you cannot run on a bare runner is not a validator.
 4. **Text is the interface.** Skills are Markdown; tools take paths and print lines.
 
+## Provenance
+
+This toolkit is original work written for this repository. It is not a copy of any article, course, or
+knowledge base. The design rules above were informed by common practice in agent engineering; no
+third-party text, code, or dataset was reproduced here. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the
+same rule applied to contributions.
+
+## Legacy Android fixture
+
+The `app/`, `gradle/`, `gradlew*`, `settings.gradle`, `build.gradle`, and
+`.github/workflows/android-ci.yml` entries are left over from an earlier phase when this repository was
+an Android CI fixture. They are **not** part of the toolkit and do not affect the checks above. Their
+package name is still `com.marvis.cifixture` and their workflow is still `android-ci`; neither has been
+renamed, because renaming would break the fixture history it exists to preserve.
+
 ## Contributing
 
 Add a skill as `skills/<kebab-name>/SKILL.md`, then run `python3 tools/validate_skill.py skills`. Add a
 tool with a matching case in `tools/selftest.sh`, and make sure the case fails before your tool exists.
+Full details in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [`LICENSE`](LICENSE).
