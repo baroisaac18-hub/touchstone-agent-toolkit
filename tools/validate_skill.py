@@ -11,13 +11,16 @@ A skill is a directory containing SKILL.md with YAML-ish front matter:
     ...body...
 
 Rules enforced here (each one maps to a real failure mode):
+  * target is either a single skill package (contains SKILL.md) or a directory with >= 1 skill
   * front matter present, fenced, and parseable as simple key: value pairs
   * name matches the directory and is kebab-case, <= 64 chars
   * description is one line, 20..1024 chars, and does not start with "This skill"
   * body non-empty, starts with a heading, and is <= 15000 chars
-  * no absolute local paths (/home/, C:\) or secrets-looking strings in the body
+  * no absolute local paths (/Users/, /home/, /root/, C:\\, D:/, \\\\server\\share)
+    without flagging URLs such as https://example.com/home/docs
+  * no secrets-looking strings in SKILL.md
 
-Exit codes: 0 all valid, 1 at least one invalid, 2 usage error.
+Exit codes: 0 all valid, 1 at least one invalid, 2 usage error, 3 BLOCKED (no skills found).
 """
 from __future__ import annotations
 
@@ -32,7 +35,13 @@ SECRET_RE = re.compile(
     r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}"
     r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
-ABS_PATH_RE = re.compile(r"(/home/[^\s)]+|[A-Za-z]:\\\\[^\s)]+)")
+# Match local absolute paths without flagging URLs like https://example.com/home/docs.
+ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._~:/%-])(?:/Users/|/home/|/root/)[^\s)\]`'\"]*"
+    r"|(?<![A-Za-z0-9+.-])[A-Za-z]:\\[^\s)\]`'\"]*"
+    r"|(?<![A-Za-z0-9+.-])[A-Za-z]:/(?!/)[^\s)\]`'\"]*"
+    r"|(?<!\\)\\\\[A-Za-z0-9._-]+\\[^\s)\]`'\"]+"
+)
 
 MAX_BODY = 15000
 MIN_DESC, MAX_DESC = 20, 1024
@@ -57,7 +66,10 @@ def split_front_matter(text: str) -> tuple[dict[str, str] | None, str, str | Non
         if ":" not in raw:
             return None, text, f"front matter line without ':': {raw!r}"
         key, _, value = raw.partition(":")
-        meta[key.strip()] = value.strip().strip('"').strip("'")
+        val = value.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        meta[key.strip()] = val.strip()
     body = "\n".join(lines[end + 1:])
     return meta, body, None
 
@@ -117,7 +129,12 @@ def check_skill(skill_dir: Path) -> list[str]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Validate agent skill packages.")
-    ap.add_argument("root", nargs="?", default="skills", help="skills directory (default: skills)")
+    ap.add_argument(
+        "root",
+        nargs="?",
+        default="skills",
+        help="skills directory or a single skill package directory (default: skills)",
+    )
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     args = ap.parse_args(argv)
 
@@ -126,8 +143,30 @@ def main(argv: list[str]) -> int:
         print(f"not a directory: {root}", file=sys.stderr)
         return 2
 
+    if (root / "SKILL.md").is_file():
+        skill_dirs = [root]
+    else:
+        skill_dirs = sorted(p for p in root.iterdir() if p.is_dir())
+
+    if not skill_dirs:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "count": 0,
+                        "invalid": 0,
+                        "verdict": "BLOCKED",
+                        "reason": f"no skill packages found in {root}",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"BLOCKED: no skill packages found in {root}", file=sys.stderr)
+        return 3
+
     results = []
-    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+    for d in skill_dirs:
         results.append({"skill": d.name, "problems": check_skill(d)})
 
     bad = [r for r in results if r["problems"]]
