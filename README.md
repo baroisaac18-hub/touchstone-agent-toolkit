@@ -3,7 +3,7 @@
 Reusable, testable pieces for people who build AI agents: skills an agent can load, and small tools
 that check the things agents usually get wrong.
 
-[![agent-toolkit](https://github.com/baroisaac18-hub/agent-ai-android-ci-fixture/actions/workflows/agent-toolkit.yml/badge.svg)](https://github.com/baroisaac18-hub/agent-ai-android-ci-fixture/actions/workflows/agent-toolkit.yml)
+[![agent-toolkit](https://github.com/baroisaac18-hub/touchstone-agent-toolkit/actions/workflows/agent-toolkit.yml/badge.svg)](https://github.com/baroisaac18-hub/touchstone-agent-toolkit/actions/workflows/agent-toolkit.yml)
 
 Everything here is dependency-free Python 3 (standard library only) or plain Markdown. Nothing phones
 home, nothing needs a key.
